@@ -32,11 +32,11 @@ const blockfrost = createProviderLimiter();
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
     const headers = {
-        project_id: process.env.BLOCKFROST_API_KEY ?? '',
+        'dmtr-api-key': process.env.DEMETER_BLOCKFROST_API_KEY ?? '',
         'Content-Type': 'application/json'
     };
 
-    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/${endpointSegment}`;
+    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost-m1.dmtr.host/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
     // Observe body hints without consuming the Response returned to callers.
@@ -61,7 +61,7 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
         while (hasMorePages && results.length < maxResults) {
             // Retry transient/rate-limit/auth failures with backoff and SURFACE a persistent
             // failure, instead of silently treating any non-2xx as "no more pages". Swallowing a
-            // 403 into blocks=0 is what let a missing/exhausted BLOCKFROST_API_KEY wedge the
+            // 403 into blocks=0 is what let a missing/exhausted provider key wedge the
             // scanner invisibly for ~24h — it kept reporting success while indexing nothing.
             let response: Awaited<ReturnType<typeof blockfrostApiCall>> | undefined;
             for (let attempt = 0; attempt <= maxRetries; attempt += 1) {

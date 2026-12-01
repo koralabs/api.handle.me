@@ -222,7 +222,9 @@ API transition rule:
 - `/mpt-root` provider probe (`probeKoiosRootHash`) rejects an empty tip response (`Koios /tip` returning `null` or no array entry) and rejects `tipSlot <= 0`. A degraded provider can no longer masquerade as a valid probe with a zero-slot tip.
 - Snapshot-import progress marker is tagged with `utxoSchemaVersion` and `snapshotHash`. An invocation that resumes with a marker whose tags don't match the currently-fetched snapshot deletes the marker, calls `clearNamespace`, and restarts from chunk 0 — so a schema bump or replaced S3 snapshot across invocations can't silently apply stale offsets to new data.
 
-### Blockfrost transport and fallback fidelity
+### Blockfrost-compatible transport and fallback fidelity
+
+The REST transport uses Demeter's network-selected `cardano-{network}.blockfrost-m1.dmtr.host` at root paths, authenticated by `DEMETER_BLOCKFROST_API_KEY` in `dmtr-api-key`; Koios remains independent. Endpoint coverage and historical parity must be verified on each provisioned port before deployment.
 
 Blockfrost callers share one process-lifetime limiter instance using the same parser/admission implementation as Koios, with independent provider state. Headers register directly at response receipt, body waits at body receipt, and every applicable signal is maxed. Success/exhausted and final-attempt holds bind later callers too. Existing pagination retry counts and pacing remain; no retry/fallback is added, and an unadmittable scanner wait is not retried early.
 

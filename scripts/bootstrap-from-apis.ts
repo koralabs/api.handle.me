@@ -7,6 +7,7 @@ import { checkNameLabel } from '@koralabs/kora-labs-common/utils/crypto';
 import { decodeCborToJson } from '@koralabs/kora-labs-common/utils/cbor';
 import { GHOST_HANDLES } from '../utils/snapshotVerification';
 import { SnapshotVerification, VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
+import { blockfrostApiCall } from '../utils/helpers';
 
 // ---------- config ----------
 
@@ -14,19 +15,16 @@ const NETWORK = ((process.env.NETWORK || 'preview').toLowerCase()) as Network;
 
 const KOIOS_HIGH = (process.env.KOIOS_API_BEARER_TOKEN ?? '').replace(/^['"]|['"]$/g, '');
 const KOIOS_LOW = (process.env.KOIOS_API_BEARER_TOKEN_LOW ?? '').replace(/^['"]|['"]$/g, '');
-const BF_HIGH = process.env.BLOCKFROST_API_KEY ?? '';
-const BF_LOW = process.env.BLOCKFROST_API_KEY_LOW ?? '';
+const BF_HIGH = process.env.DEMETER_BLOCKFROST_API_KEY ?? '';
 
 if (!KOIOS_HIGH) throw new Error('KOIOS_API_BEARER_TOKEN is required');
-if (!BF_HIGH) throw new Error('BLOCKFROST_API_KEY is required');
+if (!BF_HIGH) throw new Error('DEMETER_BLOCKFROST_API_KEY is required');
 
 const KOIOS_HIGH_RPS = Number(process.env.KOIOS_HIGH_RPS ?? 8);
 const KOIOS_LOW_RPS = Number(process.env.KOIOS_LOW_RPS ?? 3);
 const BF_HIGH_RPS = Number(process.env.BF_HIGH_RPS ?? 10);
-const BF_LOW_RPS = Number(process.env.BF_LOW_RPS ?? 10);
 
 const KOIOS_BASE = `https://${NETWORK === 'mainnet' ? 'api' : NETWORK}.koios.rest/api/v1`;
-const BF_BASE = `https://cardano-${NETWORK}.blockfrost.io/api/v0`;
 
 const MINTING_DATA_HANDLE_NAME = 'handle_root@handle_settings';
 const MINTING_DATA_ASSET_HEX = `${AssetNameLabel.LBL_222}${Buffer.from(MINTING_DATA_HANDLE_NAME, 'utf8').toString('hex')}`;
@@ -90,14 +88,11 @@ const koiosFetch = async (path: string, init: { method?: string; body?: string; 
     });
 };
 
-const blockfrostFetch = async (path: string, token: string = BF_HIGH): Promise<any> => {
-    return withNetworkRetry(`blockfrost ${path}`, async () => {
-        const r = await fetch(`${BF_BASE}/${path}`, {
-            headers: { project_id: token },
-            signal: AbortSignal.timeout(30_000)
-        });
+const blockfrostFetch = async (path: string, _token: string = BF_HIGH): Promise<any> => {
+    return withNetworkRetry(`demeter ${path}`, async () => {
+        const r = await blockfrostApiCall(path);
         if (!r.ok) {
-            throw new Error(`blockfrost ${path} ${r.status}: ${(await r.text()).slice(0, 512)}`);
+            throw new Error(`demeter ${path} ${r.status}: ${(await r.text()).slice(0, 512)}`);
         }
         return r.json();
     });
@@ -350,7 +345,6 @@ const buildPools = (): Pool[] => {
     pools.push({ name: 'koios-high', kind: 'koios', token: KOIOS_HIGH, rps: KOIOS_HIGH_RPS, batchSize: KOIOS_ASSET_BATCH });
     if (KOIOS_LOW) pools.push({ name: 'koios-low', kind: 'koios', token: KOIOS_LOW, rps: KOIOS_LOW_RPS, batchSize: KOIOS_ASSET_BATCH });
     pools.push({ name: 'bf-high', kind: 'blockfrost', token: BF_HIGH, rps: BF_HIGH_RPS, batchSize: BF_ASSET_BATCH });
-    if (BF_LOW) pools.push({ name: 'bf-low', kind: 'blockfrost', token: BF_LOW, rps: BF_LOW_RPS, batchSize: BF_ASSET_BATCH });
     return pools;
 };
 

@@ -5,14 +5,14 @@ const jsonResponse = (body: unknown, status = 200, statusText = '') => new Respo
 
 describe('Blockfrost fallback functions', () => {
     const originalFetch = global.fetch;
-    const originalBlockfrostApiKey = process.env.BLOCKFROST_API_KEY;
+    const originalBlockfrostApiKey = process.env.DEMETER_BLOCKFROST_API_KEY;
 
     beforeEach(() => {
-        process.env.BLOCKFROST_API_KEY = 'test-key';
+        process.env.DEMETER_BLOCKFROST_API_KEY = 'test-key';
     });
 
     afterEach(() => {
-        process.env.BLOCKFROST_API_KEY = originalBlockfrostApiKey;
+        process.env.DEMETER_BLOCKFROST_API_KEY = originalBlockfrostApiKey;
         global.fetch = originalFetch;
         jest.restoreAllMocks();
     });
