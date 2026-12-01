@@ -62,9 +62,9 @@ paths:
                   status: { type: string, enum: [registered, not registered] }
                   delegated_pool: { type: string, nullable: true }
         '400': { description: Invalid address or network mismatch. }
-        '404': { description: Account not found; code is stake_account_not_found. }
+        '404': { description: Provider confirms zero matching accounts; code is stake_account_not_found. }
         '429': { description: Inbound rate limit exceeded. }
-        '502': { description: Provider error or malformed provider response. }
+        '502': { description: Provider error or incomplete or malformed account response. }
         '503': { description: Provider is rate limited or the API is unavailable. }
   "/":
     get:

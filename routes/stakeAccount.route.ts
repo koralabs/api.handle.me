@@ -37,8 +37,7 @@ class StakeAccountRoute extends BaseRoute {
                 beforeStart: (earliest) => {
                     if (earliest && earliest > Date.now() + 1000) throw new ApiError(503, 'provider_busy', 'Stake provider is rate limited');
                 }
-            });
-            if (!Array.isArray(rows) || rows.length > 1) throw new Error('Invalid stake provider response');
+            }, 'exact-singleton-list');
             if (!rows.length) {
                 res.status(404).json({ code: 'stake_account_not_found', message: 'Stake account not found' });
                 return;

@@ -18,7 +18,7 @@ describe('public stake account lookup', () => {
 
     // Public response contains only the requested account's staking state; returning provider balances leaks extra data.
     it('queries only account_info and returns the scoped response', async () => {
-        const fetch = jest.fn().mockResolvedValue(new Response(JSON.stringify([{ stake_address: address, status: 'registered', delegated_pool: 'pool1example', total_balance: '123' }]), { status: 200 }));
+        const fetch = jest.fn().mockResolvedValue(new Response(JSON.stringify([{ stake_address: address, status: 'registered', delegated_pool: 'pool1example', total_balance: '123' }]), { status: 200, headers: { 'Content-Range': '0-0/1' } }));
         global.fetch = fetch;
         const response = await request(app).get(url);
         expect(response.status).toBe(200);
@@ -26,17 +26,30 @@ describe('public stake account lookup', () => {
         expect(fetch.mock.calls[0][0]).toBe(`https://${network === 'mainnet' ? 'api' : network}.koios.rest/api/v1/account_info`);
         expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ _stake_addresses: [address] });
         expect(fetch.mock.calls[0][1].method).toBe('POST');
+        expect(new Headers(fetch.mock.calls[0][1].headers).get('prefer')).toBe('count=exact');
     });
 
     // Unknown accounts remain distinct from errors; mapping malformed or failed provider responses to 404 breaks these assertions.
     it('distinguishes missing accounts and provider errors', async () => {
-        const fetch = jest.fn().mockResolvedValueOnce(new Response('[]', { status: 200 }))
-            .mockResolvedValueOnce(new Response(JSON.stringify([{ stake_address: address, status: 'registered' }]), { status: 200 }))
+        const fetch = jest.fn().mockResolvedValueOnce(new Response('[]', { status: 200, headers: { 'Content-Range': '*/0' } }))
+            .mockResolvedValueOnce(new Response(JSON.stringify([{ stake_address: address, status: 'registered' }]), { status: 200, headers: { 'Content-Range': '0-0/1' } }))
             .mockResolvedValueOnce(new Response('{}', { status: 500 }));
         global.fetch = fetch;
         expect((await request(app).get(url)).body.code).toBe('stake_account_not_found');
         expect((await request(app).get(url)).status).toBe(502);
         expect((await request(app).get(url)).status).toBe(502);
+    });
+
+    // Wallets treat the typed 404 as definitive non-registration. A partial entity is neither that nor a verified account.
+    it.each([
+        [206, '*/0', false], [200, '*/1', false], [200, undefined, false],
+        [206, '0-0/2', true], [200, '0-0/*', true], [200, '0-0/1', false], [200, '*/0', true]
+    ] as const)('rejects status=%s range=%s with singleton=%s as provider failure', async (status, range, singleton) => {
+        const rows = singleton ? [{ stake_address: address, status: 'registered', delegated_pool: null }] : [];
+        global.fetch = jest.fn().mockResolvedValue(new Response(JSON.stringify(rows), { status, headers: range ? { 'Content-Range': range } : {} }));
+        const res = await request(app).get(url);
+        expect(res.status).toBe(502);
+        expect(res.body.error).toBe('provider_error');
     });
 
     // A Koios 429 blocks subsequent callers rather than consuming more quota; dropping the shared hold causes a second fetch.
