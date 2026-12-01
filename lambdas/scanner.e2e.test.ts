@@ -321,6 +321,8 @@ describe('Scanner lambda e2e', () => {
         const methods = ['blockfrostApiCall', 'fetchPaginatedResults', 'fetchKoios', 'buildUTxOsFromKoiosTxs'] as const;
         const previous = methods.map((name) => helpers[name]);
         methods.forEach((name) => Object.defineProperty(helpers, name, { configurable: true, writable: true, value: actualHelpers[name] }));
+        const previousDemeterKey = process.env.DEMETER_BLOCKFROST_API_KEY;
+        process.env.DEMETER_BLOCKFROST_API_KEY = 'fixture-key';
         const requests: { path: string; method: string; body: unknown }[] = [];
         const unexpectedRequests: string[] = [];
         const asset = { policy_id: policy, asset_name: handleHex, quantity: '1', decimals: 0, fingerprint: 'fixture' };
@@ -330,9 +332,9 @@ describe('Scanner lambda e2e', () => {
             requests.push({ path: url.pathname, method: init?.method ?? 'GET', body });
             let result: unknown;
             if (url.hostname.endsWith('.blockfrost-m1.dmtr.host')) {
-                if (url.pathname === '/api/v0/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
-                else if (url.pathname === '/api/v0/blocks/provider_block/next') result = [];
-                else if (url.pathname === '/api/v0/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];
+                if (url.pathname === '/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
+                else if (url.pathname === '/blocks/provider_block/next') result = [];
+                else if (url.pathname === '/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];
             } else if (url.hostname.endsWith('.koios.rest')) {
                 if (url.pathname === '/api/v1/block_txs') result = [{ block_hash: 'provider_block', tx_hash: 'rollback_tx' }];
                 else if (url.pathname === '/api/v1/tx_info') result = [{
@@ -371,6 +373,8 @@ describe('Scanner lambda e2e', () => {
                 { _asset_list: [[policy, handleHex], [policy, `000643b0${handleHex.slice(8)}`], [policy, `00001070${handleHex.slice(8)}`]], _extended: true }
             ]);
         } finally {
+            if (previousDemeterKey === undefined) delete process.env.DEMETER_BLOCKFROST_API_KEY;
+            else process.env.DEMETER_BLOCKFROST_API_KEY = previousDemeterKey;
             fetchSpy.mockRestore();
             methods.forEach((name, index) => Object.defineProperty(helpers, name, { configurable: true, writable: true, value: previous[index] }));
         }
