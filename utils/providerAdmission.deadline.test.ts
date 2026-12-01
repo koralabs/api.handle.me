@@ -8,7 +8,7 @@ const admission = (deadline = epoch + 240_000) => ({ beforeStart: (earliest = Da
 const response = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers });
 
 beforeEach(() => {
-    jest.replaceProperty(process, 'env', { ...process.env, BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
+    jest.replaceProperty(process, 'env', { ...process.env, DEMETER_BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
     jest.useFakeTimers({ now: epoch });
     jest.isolateModules(() => { helpers = require('./helpers'); });
 });
@@ -126,7 +126,7 @@ it('rejects a future script-metadata pacing slot and preserves the budget signal
     const caught = helpers.fetchBlockfrostTxInfo('tx', admission(epoch + 250)).catch(error => error);
     await jest.advanceTimersByTimeAsync(1000);
     expect(await caught).toMatchObject({ code: 'REQUEST_DEADLINE_EXCEEDED' });
-    expect(paths).toEqual(['/api/v0/txs/tx', '/api/v0/txs/tx/utxos', '/api/v0/scripts/script/cbor']);
+    expect(paths).toEqual(['/txs/tx', '/txs/tx/utxos', '/scripts/script/cbor']);
 });
 
 // Invariant: mint metadata read failures halt instead of persisting empty successful data.

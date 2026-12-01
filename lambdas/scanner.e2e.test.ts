@@ -329,7 +329,7 @@ describe('Scanner lambda e2e', () => {
             const body = init?.body ? JSON.parse(String(init.body)) : null;
             requests.push({ path: url.pathname, method: init?.method ?? 'GET', body });
             let result: unknown;
-            if (url.hostname.endsWith('.blockfrost.io')) {
+            if (url.hostname.endsWith('.blockfrost-m1.dmtr.host')) {
                 if (url.pathname === '/api/v0/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
                 else if (url.pathname === '/api/v0/blocks/provider_block/next') result = [];
                 else if (url.pathname === '/api/v0/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];

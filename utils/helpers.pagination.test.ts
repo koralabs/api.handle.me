@@ -16,28 +16,28 @@ beforeEach(() => {
 
 describe('helpers pagination tests', () => {
     const originalFetch = global.fetch;
-    const originalBlockfrostApiKey = process.env.BLOCKFROST_API_KEY;
+    const originalBlockfrostApiKey = process.env.DEMETER_BLOCKFROST_API_KEY;
     const originalKoiosToken = process.env.KOIOS_API_BEARER_TOKEN;
 
     afterEach(() => {
-        process.env.BLOCKFROST_API_KEY = originalBlockfrostApiKey;
+        process.env.DEMETER_BLOCKFROST_API_KEY = originalBlockfrostApiKey;
         process.env.KOIOS_API_BEARER_TOKEN = originalKoiosToken;
         global.fetch = originalFetch;
         jest.restoreAllMocks();
     });
 
     it('blockfrostApiCall should call expected endpoint and headers', async () => {
-        process.env.BLOCKFROST_API_KEY = 'test-key';
+        process.env.DEMETER_BLOCKFROST_API_KEY = 'test-key';
         const fetchMock = jest.fn().mockResolvedValue(jsonResponse({}));
         global.fetch = fetchMock as any;
 
         await blockfrostApiCall('blocks/latest');
 
         expect(fetchMock).toHaveBeenCalledWith(
-            `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/blocks/latest`,
+            `https://cardano-${NETWORK.toLowerCase()}.blockfrost-m1.dmtr.host/blocks/latest`,
             {
                 headers: {
-                    project_id: 'test-key',
+                    'dmtr-api-key': 'test-key',
                     'Content-Type': 'application/json'
                 },
                 redirect: 'manual',
@@ -220,7 +220,7 @@ describe('helpers pagination tests', () => {
         const txHashes = ['tx-hash-1'];
         const txInfoResponse = [{ tx_hash: 'tx-hash-1', outputs: [], assets_minted: [] }];
         const fetchMock = jest.fn().mockImplementation(async (url: string) => {
-            if (url.includes('blockfrost.io')) {
+            if (url.includes('blockfrost-m1.dmtr.host')) {
                 return jsonResponse(txHashes);
             }
 

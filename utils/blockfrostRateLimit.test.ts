@@ -5,7 +5,7 @@ const originalFetch = global.fetch;
 const epoch = 1_000_000;
 const reply = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers });
 beforeEach(() => {
-    jest.replaceProperty(process, 'env', { ...process.env, BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
+    jest.replaceProperty(process, 'env', { ...process.env, DEMETER_BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
     jest.useFakeTimers({ now: epoch });
     jest.isolateModules(() => { helpers = require('./helpers'); });
 });
