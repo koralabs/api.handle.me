@@ -1,5 +1,9 @@
 # Handles Public API Spec
 
+## Public stake account lookup
+
+`GET /stake-accounts/{network}/{address}` accepts a Bech32 reward address and explicit `mainnet`, `preview`, or `preprod`; the network must match the API instance. It validates the checksum, address type and network ID before using the shared Koios transport for fixed `POST account_info` (including its server-held token and quota state). It returns only `stake_address`, `status` and `delegated_pool`. A missing account is 404 with `stake_account_not_found`; provider failures are 502 and provider rate limits 503, never absent accounts. The existing inbound rate limiter and CORS configuration apply. The route accepts no upstream URL, method, path, token, or header selection. See [OpenAPI](../swagger.yml). Deploy and verify this route, its CORS origin and rate limiting before any browser client is configured to use it.
+
 ## Domain Terminology
 - Handle: a “root” ADA Handle (example: `$alice`) minted as a Cardano native asset/NFT.
 - Root Handle: a handle that can own/manage SubHandles (examples in Catalyst use `acme` as a root for `treasury@acme`).
