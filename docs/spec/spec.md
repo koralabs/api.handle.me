@@ -223,7 +223,7 @@ API transition rule:
 
 ### Blockfrost-compatible transport and fallback fidelity
 
-The REST transport uses Demeter's network-selected `cardano-{network}.blockfrost-m1.dmtr.host` at root paths, authenticated by `DEMETER_BLOCKFROST_API_KEY` in `dmtr-api-key`; Koios remains independent. Endpoint coverage and historical parity must be verified on each provisioned port before deployment.
+The REST transport uses Demeter's network-selected `cardano-{network}.blockfrost-m1.dmtr.host` at root paths, authenticated by `DEMETER_BLOCKFROST_API_KEY` in `dmtr-api-key`; Koios remains independent. Before dispatch, the transport rejects networks other than preview, preprod and mainnet and rejects a missing or blank key. Bootstrap uses the same configuration validation. Endpoint coverage and historical parity must be verified on each provisioned port before deployment.
 
 Blockfrost callers share one process-lifetime limiter instance using the same parser/admission implementation as Koios, with independent provider state. Headers register directly at response receipt, body waits at body receipt, and every applicable signal is maxed. Success/exhausted and final-attempt holds bind later callers too. Existing pagination retry counts and pacing remain; no retry/fallback is added, and an unadmittable scanner wait is not retried early.
 

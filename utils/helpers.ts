@@ -3,6 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
+import { getDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -31,12 +32,13 @@ const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 const blockfrost = createProviderLimiter();
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
+    const { baseUrl, apiKey } = getDemeterRestConfig();
     const headers = {
-        'dmtr-api-key': process.env.DEMETER_BLOCKFROST_API_KEY ?? '',
+        'dmtr-api-key': apiKey,
         'Content-Type': 'application/json'
     };
 
-    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost-m1.dmtr.host/${endpointSegment}`;
+    const url = `${baseUrl}/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
     // Observe body hints without consuming the Response returned to callers.

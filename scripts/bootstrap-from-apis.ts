@@ -8,17 +8,15 @@ import { decodeCborToJson } from '@koralabs/kora-labs-common/utils/cbor';
 import { GHOST_HANDLES } from '../utils/snapshotVerification';
 import { SnapshotVerification, VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
 import { blockfrostApiCall } from '../utils/helpers';
+import { getDemeterRestConfig } from '../utils/demeterRestConfig';
 
 // ---------- config ----------
 
-const NETWORK = ((process.env.NETWORK || 'preview').toLowerCase()) as Network;
+const { network: NETWORK, apiKey: BF_HIGH } = getDemeterRestConfig();
 
 const KOIOS_HIGH = (process.env.KOIOS_API_BEARER_TOKEN ?? '').replace(/^['"]|['"]$/g, '');
 const KOIOS_LOW = (process.env.KOIOS_API_BEARER_TOKEN_LOW ?? '').replace(/^['"]|['"]$/g, '');
-const BF_HIGH = process.env.DEMETER_BLOCKFROST_API_KEY ?? '';
-
 if (!KOIOS_HIGH) throw new Error('KOIOS_API_BEARER_TOKEN is required');
-if (!BF_HIGH) throw new Error('DEMETER_BLOCKFROST_API_KEY is required');
 
 const KOIOS_HIGH_RPS = Number(process.env.KOIOS_HIGH_RPS ?? 8);
 const KOIOS_LOW_RPS = Number(process.env.KOIOS_LOW_RPS ?? 3);
