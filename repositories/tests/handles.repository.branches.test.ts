@@ -432,6 +432,37 @@ describe('HandlesRepository branch tests', () => {
         expect(loggerSpy).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'processScannedHandleInfo.unknownAssetName' }));
     });
 
+    // The call site must honour the exclusion table: dropping the guard makes the preview root diverge from
+    // chain again. NETWORK is read at import, so load the repository under a preview environment.
+    it.each([
+        { network: 'preview', name: 'e2eg5cwy603gxhb', expected: '' },
+        { network: 'preview', name: 'e2eyvw0lk36hw6z', expected: '00003090' },
+        { network: 'mainnet', name: 'e2eg5cwy603gxhb', expected: '00003090' }
+    ])('on $network, $name keeps registry labels "$expected" when a 003 token is scanned', ({ network, name, expected }) => {
+        const previous = process.env.NETWORK;
+        process.env.NETWORK = network;
+        try {
+            jest.isolateModules(() => {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                const { HandlesRepository: IsolatedRepository } = require('../handlesRepository');
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                const { AssetNameLabel: Label } = require('@koralabs/kora-labs-common');
+                const repo = new IsolatedRepository(buildStoreMock());
+                const saveSpy = jest.spyOn(repo, 'save').mockImplementation(jest.fn());
+                const existing = {
+                    name, hex: `${Label.LBL_222}${Buffer.from(name).toString('hex')}`, policy, utxo: 'owner_tx#0', holder, holder_type: 'wallet',
+                    handle_type: HandleType.HANDLE, amount: 1, updated_slot_number: 50, created_slot_number: 10, registry_labels: '',
+                    resolved_addresses: { ada: address }, rarity: 'basic', og_number: 0, characters: 'letters', numeric_modifiers: '', length: name.length
+                } as any;
+                const utxo = { ...buildUtxo(`${Label.LBL_003}${Buffer.from(name).toString('hex')}`, 100), id: 'other_validator_tx#0' };
+                repo.updateHandleIndexes(utxo, new Map([[name, [{ created_slot: 10, metadata: {}, txHash: 'mint' }]]]) as any, new Map([[name, existing]]), new Map());
+                expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ name, registry_labels: expected }), existing);
+            });
+        } finally {
+            if (previous === undefined) delete process.env.NETWORK; else process.env.NETWORK = previous;
+        }
+    });
+
     it('applies virtual subhandle resolved addresses from datum payload', () => {
         const repo = new HandlesRepository(buildStoreMock());
         const saveSpy = jest.spyOn(repo, 'save').mockImplementation(jest.fn());

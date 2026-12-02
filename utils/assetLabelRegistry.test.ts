@@ -4,6 +4,7 @@ import {
     ensureLabel,
     ensureNoLabel,
     insertLabel,
+    isFoldedRegistryLabel,
     isRegistryLabel,
     LBL_001,
     LBL_002,
@@ -97,5 +98,25 @@ describe('encodeRegistryValue / registryValueBuffer — the bare label set', () 
         expect(registryValueBuffer('')).toEqual(Buffer.alloc(0));
         expect(registryValueBuffer(LBL_001)).toEqual(valueBuffer(LBL_001));
         expect(registryValueBuffer(LBL_001 + LBL_002)).toEqual(valueBuffer(LBL_001 + LBL_002));
+    });
+});
+
+describe('assetLabelRegistry — labels minted outside the on-chain fold', () => {
+    // The chain root is authoritative. Preview's two 003 tokens were minted by another validator, so the
+    // on-chain value excludes them; counting them is what stopped the root matching (2026-12-02).
+    it('excludes exactly the listed preview 003 pairs and nothing else', () => {
+        for (const name of ['e2eg5cwy603gxhb', 'e2ersofzduj7n1o']) {
+            expect(isFoldedRegistryLabel('preview', name, LBL_003)).toBe(false);
+            expect(isFoldedRegistryLabel('PREVIEW', name, LBL_003.toUpperCase())).toBe(false);
+            expect(isFoldedRegistryLabel('preview', name, LBL_001)).toBe(true);
+            expect(isFoldedRegistryLabel('preview', name, LBL_004)).toBe(true);
+        }
+        expect(isFoldedRegistryLabel('preview', 'e2eyvw0lk36hw6z', LBL_004)).toBe(true);
+        expect(isFoldedRegistryLabel('preview', 'someoneelse', LBL_003)).toBe(true);
+    });
+
+    it('never excludes on mainnet or preprod', () => {
+        expect(isFoldedRegistryLabel('mainnet', 'e2eg5cwy603gxhb', LBL_003)).toBe(true);
+        expect(isFoldedRegistryLabel('preprod', 'e2eg5cwy603gxhb', LBL_003)).toBe(true);
     });
 });

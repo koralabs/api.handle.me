@@ -10,6 +10,7 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import {
     ensureLabel,
     ensureNoLabel,
+    isFoldedRegistryLabel,
     isRegistryLabel
 } from '../utils/assetLabelRegistry';
 import { canonicalJsonStringify } from '../utils/helpers';
@@ -1186,7 +1187,7 @@ export class HandlesRepository {
                 // WS1 asset-label registry: record presence of a tracked label (001-004) on this
                 // handle. Idempotent — a re-scan or a multi-minted 001 ("ignore anything more than
                 // one") collapses to a single set member, matching the on-chain registry value.
-                if (isRegistryLabel(assetDetails.assetLabel)) {
+                if (isRegistryLabel(assetDetails.assetLabel) && isFoldedRegistryLabel(NETWORK, name, `${assetDetails.assetLabel}`)) {
                     handle.registry_labels = ensureLabel(handle.registry_labels ?? '', `${assetDetails.assetLabel}`.toLowerCase());
                 }
 

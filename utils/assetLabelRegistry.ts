@@ -35,6 +35,25 @@ export const REGISTRY_LABEL_PREFIXES: ReadonlySet<string> = new Set([LBL_001, LB
 export const isRegistryLabel = (assetLabel: string | null | undefined): boolean =>
     !!assetLabel && REGISTRY_LABEL_PREFIXES.has(assetLabel.toLowerCase());
 
+/**
+ * MITIGATION, not a root-cause fix. These tokens exist on chain but were minted OUTSIDE the
+ * `demimntmpt` MintLabelAssets fold (by validator ba5cb74f…, not the current DeMi script), so the
+ * on-chain registry value never included them. The chain root is the authority; counting them makes
+ * the api root diverge and deadlocks minting on that network (preview, 2026-12-02: first correct
+ * recognition of 003 added two such labels and the root stopped matching).
+ * Excluding exactly these (handle, label) pairs reproduces the chain root byte for byte (verified
+ * offline against the post-004 chain root f0043423…). The root-cause alternative is an operator
+ * on-chain registry sync; remove an entry when the chain value includes its label. Mainnet: none.
+ */
+export const UNFOLDED_REGISTRY_LABELS: Record<string, Record<string, readonly string[]>> = {
+    mainnet: {},
+    preview: { e2eg5cwy603gxhb: [LBL_003], e2ersofzduj7n1o: [LBL_003] }
+};
+
+/** Does the on-chain registry value for this handle include `label`? False only for the table above. */
+export const isFoldedRegistryLabel = (network: string, handleName: string, label: string): boolean =>
+    !UNFOLDED_REGISTRY_LABELS[network.toLowerCase()]?.[handleName]?.includes(label.toLowerCase());
+
 // ───────────────────────── label set (port of labelSet.ts) ─────────────────────────
 
 const LABEL_WIDTH_HEX = 8; // 4 bytes
