@@ -1,6 +1,6 @@
 {
-  "commit": "3dc27b724c7855c76efd01b268dbcb0e2345b5cb",
+  "commit": "1eec31a32f6061325ea80fc6ec0745022d9f5f7c",
   "result": "pass",
-  "command": "scripts/local-tests.sh",
-  "at": "2026-11-04T18:47:35Z"
+  "command": "bash -ec ./.github/scripts/test-deploy-env-guard.sh; npm run test:container; node --require ./tests/network-guard.cjs tests/run-tests.cjs guard; node --require ./tests/network-guard.cjs tests/run-tests.cjs unit --testPathIgnorePatterns "\.e2e\.test\.ts$" "<rootDir>/tmp/" "/node_modules/"",
+  "at": "2026-12-02T23:34:19Z"
 }
