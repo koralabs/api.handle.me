@@ -400,6 +400,38 @@ describe('HandlesRepository branch tests', () => {
         );
     });
 
+    // Contract 2: only the owner token moves a Handle. A 004 client registration is held at its own script, so
+    // reading it as the Handle moved the owner/UTxO and left the registry label out (preview, 2026-12-02: root
+    // mismatch at tip). Uses the real label codec — mocking it would hide the defect.
+    it.each([
+        ['004', AssetNameLabel.LBL_004],
+        ['003', AssetNameLabel.LBL_003],
+        ['002', AssetNameLabel.LBL_002]
+    ])('records the %s registry label without moving the Handle owner or UTxO', (_name, label) => {
+        const registrationScript = 'addr_test1wz855kfzs7mywme96qz47d8hrncw3cwr232k7ye3xyy0ztq3q2nz0';
+        const repo = new HandlesRepository(buildStoreMock());
+        const saveSpy = jest.spyOn(repo, 'save').mockImplementation(jest.fn());
+        const loggerSpy = jest.spyOn(Logger, 'log').mockImplementation(jest.fn());
+        const existing = {
+            name: 'tiny', hex: `${AssetNameLabel.LBL_222}${Buffer.from('tiny').toString('hex')}`, policy,
+            utxo: 'owner_tx#0', holder, holder_type: 'wallet', handle_type: HandleType.HANDLE, amount: 1,
+            updated_slot_number: 50, created_slot_number: 10, registry_labels: '',
+            resolved_addresses: { ada: address }, rarity: 'basic', og_number: 0, characters: 'letters', numeric_modifiers: '', length: 4
+        } as any;
+        const asset = `${label}${Buffer.from('tiny').toString('hex')}`;
+        const utxo = { ...buildUtxo(asset, 100), id: 'registration_tx#1', tx_id: 'registration_tx', index: 1, address: registrationScript };
+        const mintingData = new Map<string, any[]>([['tiny', [{ created_slot: 10, metadata: {}, txHash: 'mint' }]]]);
+
+        repo.updateHandleIndexes(utxo, mintingData as any, new Map([['tiny', existing]]), new Map());
+
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+        expect(saveSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ name: 'tiny', utxo: 'owner_tx#0', holder, holder_type: 'wallet', resolved_addresses: { ada: address }, updated_slot_number: 50, registry_labels: label }),
+            existing
+        );
+        expect(loggerSpy).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'processScannedHandleInfo.unknownAssetName' }));
+    });
+
     it('applies virtual subhandle resolved addresses from datum payload', () => {
         const repo = new HandlesRepository(buildStoreMock());
         const saveSpy = jest.spyOn(repo, 'save').mockImplementation(jest.fn());

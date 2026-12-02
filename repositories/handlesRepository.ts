@@ -1172,6 +1172,13 @@ export class HandlesRepository {
                         }
                         break;
                     }
+                    // Registry-only labels (002/003/004): their presence is recorded in the registry value by the
+                    // block below. They never own, move, or change a Handle's address, UTxO, or personalization —
+                    // a 004 client registration sits at its own holding script, not with the owner.
+                    case AssetNameLabel.LBL_002:
+                    case AssetNameLabel.LBL_003:
+                    case AssetNameLabel.LBL_004:
+                        break;
                     default:
                         Logger.log({ message: `Unknown asset: ${handle.name}`, category: LogCategory.ERROR, event: 'processScannedHandleInfo.unknownAssetName' });
                 }
