@@ -10,6 +10,7 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import {
     ensureLabel,
     ensureNoLabel,
+    isFoldedRegistryLabel,
     isRegistryLabel
 } from '../utils/assetLabelRegistry';
 import { canonicalJsonStringify } from '../utils/helpers';
@@ -1172,6 +1173,13 @@ export class HandlesRepository {
                         }
                         break;
                     }
+                    // Registry-only labels (002/003/004): their presence is recorded in the registry value by the
+                    // block below. They never own, move, or change a Handle's address, UTxO, or personalization —
+                    // a 004 client registration sits at its own holding script, not with the owner.
+                    case AssetNameLabel.LBL_002:
+                    case AssetNameLabel.LBL_003:
+                    case AssetNameLabel.LBL_004:
+                        break;
                     default:
                         Logger.log({ message: `Unknown asset: ${handle.name}`, category: LogCategory.ERROR, event: 'processScannedHandleInfo.unknownAssetName' });
                 }
@@ -1180,7 +1188,12 @@ export class HandlesRepository {
                 // handle. Idempotent — a re-scan or a multi-minted 001 ("ignore anything more than
                 // one") collapses to a single set member, matching the on-chain registry value.
                 if (isRegistryLabel(assetDetails.assetLabel)) {
-                    handle.registry_labels = ensureLabel(handle.registry_labels ?? '', `${assetDetails.assetLabel}`.toLowerCase());
+                    const label = `${assetDetails.assetLabel}`.toLowerCase();
+                    // A token the on-chain fold never counted must also be cleared from state stored before the
+                    // exclusion existed, or it keeps feeding the root (a reindex clones the stored record).
+                    handle.registry_labels = isFoldedRegistryLabel(NETWORK, name, label)
+                        ? ensureLabel(handle.registry_labels ?? '', label)
+                        : ensureNoLabel(handle.registry_labels ?? '', label);
                 }
 
                 const holder = buildHolderInfo(handle.resolved_addresses.ada)
