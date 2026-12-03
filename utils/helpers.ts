@@ -3,6 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
+import { getDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -31,12 +32,13 @@ const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 const blockfrost = createProviderLimiter();
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
+    const { baseUrl, apiKey } = getDemeterRestConfig();
     const headers = {
-        project_id: process.env.BLOCKFROST_API_KEY ?? '',
+        'dmtr-api-key': apiKey,
         'Content-Type': 'application/json'
     };
 
-    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/${endpointSegment}`;
+    const url = `${baseUrl}/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
     // Observe body hints without consuming the Response returned to callers.
@@ -61,7 +63,7 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
         while (hasMorePages && results.length < maxResults) {
             // Retry transient/rate-limit/auth failures with backoff and SURFACE a persistent
             // failure, instead of silently treating any non-2xx as "no more pages". Swallowing a
-            // 403 into blocks=0 is what let a missing/exhausted BLOCKFROST_API_KEY wedge the
+            // 403 into blocks=0 is what let a missing/exhausted provider key wedge the
             // scanner invisibly for ~24h — it kept reporting success while indexing nothing.
             let response: Awaited<ReturnType<typeof blockfrostApiCall>> | undefined;
             for (let attempt = 0; attempt <= maxRetries; attempt += 1) {

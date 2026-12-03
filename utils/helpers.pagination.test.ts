@@ -16,34 +16,57 @@ beforeEach(() => {
 
 describe('helpers pagination tests', () => {
     const originalFetch = global.fetch;
-    const originalBlockfrostApiKey = process.env.BLOCKFROST_API_KEY;
+    const originalBlockfrostApiKey = process.env.DEMETER_BLOCKFROST_API_KEY;
     const originalKoiosToken = process.env.KOIOS_API_BEARER_TOKEN;
 
+    beforeEach(() => { process.env.DEMETER_BLOCKFROST_API_KEY = 'test-key'; });
+
     afterEach(() => {
-        process.env.BLOCKFROST_API_KEY = originalBlockfrostApiKey;
+        process.env.DEMETER_BLOCKFROST_API_KEY = originalBlockfrostApiKey;
         process.env.KOIOS_API_BEARER_TOKEN = originalKoiosToken;
         global.fetch = originalFetch;
         jest.restoreAllMocks();
     });
 
     it('blockfrostApiCall should call expected endpoint and headers', async () => {
-        process.env.BLOCKFROST_API_KEY = 'test-key';
+        process.env.DEMETER_BLOCKFROST_API_KEY = 'test-key';
         const fetchMock = jest.fn().mockResolvedValue(jsonResponse({}));
         global.fetch = fetchMock as any;
 
         await blockfrostApiCall('blocks/latest');
 
         expect(fetchMock).toHaveBeenCalledWith(
-            `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/blocks/latest`,
+            `https://cardano-${NETWORK.toLowerCase()}.blockfrost-m1.dmtr.host/blocks/latest`,
             {
                 headers: {
-                    project_id: 'test-key',
+                    'dmtr-api-key': 'test-key',
                     'Content-Type': 'application/json'
                 },
                 redirect: 'manual',
                 signal: expect.anything()
             }
         );
+    });
+
+    // Invalid configuration must never dispatch a request carrying credentials.
+    // Without the boundary validation, either case invokes the mocked fetch.
+    it.each([
+        ['unknown network', 'invalid.example', 'test-key', 'Unsupported Demeter REST network'],
+        ['missing key', 'preview', undefined, 'DEMETER_BLOCKFROST_API_KEY is required'],
+        ['blank key', 'preview', '   ', 'DEMETER_BLOCKFROST_API_KEY is required']
+    ])('rejects %s before dispatch', async (_case, network, key, message) => {
+        const originalNetwork = process.env.NETWORK;
+        process.env.NETWORK = network;
+        if (key === undefined) delete process.env.DEMETER_BLOCKFROST_API_KEY;
+        else process.env.DEMETER_BLOCKFROST_API_KEY = key;
+        global.fetch = jest.fn();
+        try {
+            await expect(blockfrostApiCall('blocks/latest')).rejects.toThrow(message);
+            expect(global.fetch).not.toHaveBeenCalled();
+        } finally {
+            if (originalNetwork === undefined) delete process.env.NETWORK;
+            else process.env.NETWORK = originalNetwork;
+        }
     });
 
     it('fetchPaginatedResults should return empty list on 404', async () => {
@@ -220,7 +243,7 @@ describe('helpers pagination tests', () => {
         const txHashes = ['tx-hash-1'];
         const txInfoResponse = [{ tx_hash: 'tx-hash-1', outputs: [], assets_minted: [] }];
         const fetchMock = jest.fn().mockImplementation(async (url: string) => {
-            if (url.includes('blockfrost.io')) {
+            if (url.includes('blockfrost-m1.dmtr.host')) {
                 return jsonResponse(txHashes);
             }
 
