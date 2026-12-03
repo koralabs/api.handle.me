@@ -19,6 +19,7 @@ Reading Handle state directly from chain providers for every request is expensiv
 - Serve Handle reads from an indexed store with predictable latency
 - Keep API responses available while scanner catches up (HTTP `202` behavior)
 - Support both wallet-facing lookups and builder-focused utilities (`/datum`, `/scripts`)
+- Provide a narrowly scoped public stake-account delegation lookup so wallets do not embed provider credentials.
 - Support MCP-based read access for tool-using clients
 - Support local development and production Lambda deployment patterns
 

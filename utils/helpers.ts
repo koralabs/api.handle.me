@@ -106,12 +106,13 @@ export const fetchTxList = async (block: string) => {
     return txList;
 };
 
-export const fetchKoios = async (path: string, method = 'GET', body?: string, admission?: KoiosAdmission) => {
+export const fetchKoios = async (path: string, method = 'GET', body?: string, admission?: KoiosAdmission, result: 'json' | 'exact-singleton-list' = 'json') => {
     const url = `https://${NETWORK.toLowerCase() === 'mainnet' ? 'api' : NETWORK.toLowerCase()}.koios.rest/api/v1/${path}`;
     const koiosToken = process.env.KOIOS_API_BEARER_TOKEN?.trim();
     const headers: Record<string, string> = {
         'Content-Type': 'application/json'
     };
+    if (result === 'exact-singleton-list') headers.Prefer = 'count=exact';
     if (koiosToken) {
         headers.Authorization = `Bearer ${koiosToken}`;
     }
@@ -153,6 +154,15 @@ export const fetchKoios = async (path: string, method = 'GET', body?: string, ad
 
     const responseJson = parseResponseJson();
     observeKoiosBody(responseJson);
+    if (result === 'exact-singleton-list') {
+        // For account lookups an empty array is a definitive not-found only with the exact zero total.
+        const range = response.headers.get('Content-Range');
+        const unit = response.headers.get('Range-Unit');
+        if (response.status !== 200 || (unit !== null && unit.toLowerCase() !== 'items') ||
+            !Array.isArray(responseJson) || responseJson.length > 1 || range !== (responseJson.length === 0 ? '*/0' : '0-0/1')) {
+            throw new Error('Incomplete Koios singleton result');
+        }
+    }
     return responseJson;
 };
 
