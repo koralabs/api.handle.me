@@ -1187,8 +1187,13 @@ export class HandlesRepository {
                 // WS1 asset-label registry: record presence of a tracked label (001-004) on this
                 // handle. Idempotent — a re-scan or a multi-minted 001 ("ignore anything more than
                 // one") collapses to a single set member, matching the on-chain registry value.
-                if (isRegistryLabel(assetDetails.assetLabel) && isFoldedRegistryLabel(NETWORK, name, `${assetDetails.assetLabel}`)) {
-                    handle.registry_labels = ensureLabel(handle.registry_labels ?? '', `${assetDetails.assetLabel}`.toLowerCase());
+                if (isRegistryLabel(assetDetails.assetLabel)) {
+                    const label = `${assetDetails.assetLabel}`.toLowerCase();
+                    // A token the on-chain fold never counted must also be cleared from state stored before the
+                    // exclusion existed, or it keeps feeding the root (a reindex clones the stored record).
+                    handle.registry_labels = isFoldedRegistryLabel(NETWORK, name, label)
+                        ? ensureLabel(handle.registry_labels ?? '', label)
+                        : ensureNoLabel(handle.registry_labels ?? '', label);
                 }
 
                 const holder = buildHolderInfo(handle.resolved_addresses.ada)
