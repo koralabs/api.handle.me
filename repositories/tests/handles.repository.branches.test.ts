@@ -435,10 +435,11 @@ describe('HandlesRepository branch tests', () => {
     // The call site must honour the exclusion table: dropping the guard makes the preview root diverge from
     // chain again. NETWORK is read at import, so load the repository under a preview environment.
     it.each([
-        { network: 'preview', name: 'e2eg5cwy603gxhb', expected: '' },
-        { network: 'preview', name: 'e2eyvw0lk36hw6z', expected: '00003090' },
-        { network: 'mainnet', name: 'e2eg5cwy603gxhb', expected: '00003090' }
-    ])('on $network, $name keeps registry labels "$expected" when a 003 token is scanned', ({ network, name, expected }) => {
+        { network: 'preview', name: 'e2eg5cwy603gxhb', stored: '00003090', expected: '' }, // stale from the first reindex
+        { network: 'preview', name: 'e2eg5cwy603gxhb', stored: '', expected: '' },
+        { network: 'preview', name: 'e2eyvw0lk36hw6z', stored: '', expected: '00003090' },
+        { network: 'mainnet', name: 'e2eg5cwy603gxhb', stored: '', expected: '00003090' }
+    ])('on $network, $name with stored labels "$stored" ends with "$expected" when a 003 token is scanned', ({ network, name, stored, expected }) => {
         const previous = process.env.NETWORK;
         process.env.NETWORK = network;
         try {
@@ -451,7 +452,7 @@ describe('HandlesRepository branch tests', () => {
                 const saveSpy = jest.spyOn(repo, 'save').mockImplementation(jest.fn());
                 const existing = {
                     name, hex: `${Label.LBL_222}${Buffer.from(name).toString('hex')}`, policy, utxo: 'owner_tx#0', holder, holder_type: 'wallet',
-                    handle_type: HandleType.HANDLE, amount: 1, updated_slot_number: 50, created_slot_number: 10, registry_labels: '',
+                    handle_type: HandleType.HANDLE, amount: 1, updated_slot_number: 50, created_slot_number: 10, registry_labels: stored,
                     resolved_addresses: { ada: address }, rarity: 'basic', og_number: 0, characters: 'letters', numeric_modifiers: '', length: name.length
                 } as any;
                 const utxo = { ...buildUtxo(`${Label.LBL_003}${Buffer.from(name).toString('hex')}`, 100), id: 'other_validator_tx#0' };
