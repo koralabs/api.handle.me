@@ -1,6 +1,6 @@
 {
-  "commit": "1eec31a32f6061325ea80fc6ec0745022d9f5f7c",
+  "commit": "5c0756feae51c5fb01d98da3c8fb994bbfa032b9",
   "result": "pass",
-  "command": "test-deploy-env-guard.sh; npm run test:container; tests/run-tests.cjs guard; tests/run-tests.cjs unit (e2e and local tmp scratch excluded)",
-  "at": "2026-12-02T23:34:19Z"
+  "command": "/tmp/api-gate.sh",
+  "at": "2026-12-03T00:00:36Z"
 }
