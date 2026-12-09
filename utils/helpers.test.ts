@@ -386,6 +386,12 @@ describe('helper tests', () => {
                     tx_id: 'fe40d980c3105c956c2cf29567966b6cafcab0e150e856ec6d4969a4d08aa353'
                 }
             ]);
+
+            // A transaction whose CIP-25 label is present but null (seen on mainnet at slot 205025855)
+            // must not stop the scanner: its Handle outputs are still built, with no 721 metadata.
+            const withNullLabel = buildUTxOsFromKoiosTxs(koiosTransaction.map((t) => ({ ...t, metadata: { '721': null } as any })));
+            expect(withNullLabel.map((u) => u.id)).toEqual(result.map((u) => u.id));
+            expect(withNullLabel.every((u) => Object.keys(u.metadata).length === 0)).toBe(true);
         });
     });
 
