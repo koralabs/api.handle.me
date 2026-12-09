@@ -45,6 +45,13 @@ describe('Mint Routes Test', () => {
                 status: 400,
                 code: 'handle_type_unsupported_for_mint'
             }));
+
+            // A missing handle_type is a client error (400), not a TypeError 500.
+            const missing = jest.fn();
+            // @ts-expect-error
+            await mintController.mint({ body: { ...body, handle_type: undefined } }, response, missing);
+            expect(missing.mock.calls[0][0]).toEqual(expect.objectContaining({ status: 400, code: 'invalid_handle_type' }));
+            expect(mintMySubHandle).not.toHaveBeenCalled();
         });
 
         it('Should mint SubHandle', async () => {
