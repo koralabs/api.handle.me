@@ -1,6 +1,6 @@
 {
-  "commit": "377c8706c287990c9cc0b2f51da204855e3ce578",
+  "commit": "fde48ec9f0e715821137bf8fadf2b668be91c6cc",
   "result": "pass",
-  "command": "/tmp/api-gate.sh",
-  "at": "2026-12-03T00:13:33Z"
+  "command": "bash ../check.sh native",
+  "at": "2026-12-11T23:29:19Z"
 }
