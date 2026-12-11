@@ -9,6 +9,8 @@
 2. Check `/health` and Valkey metrics: `lockLambdas`, `currentSlot`, `currentBlockHash`, `lastSlot`
 3. Check the worker's box deployment `logTail` and systemd/Fn timeout messages
 
+`scannerLambda.bootstrapFailure` means the self-hosted entrypoint could not validate the startup environment or load the scanner application. After the application loads, an uncaught invocation error is reported as `scannerLambda.error`, including failures during index initialization, reindexing or rollback as well as during the scan loop. Use the error message, stack and step breadcrumbs to identify the failing stage; the event alone does not identify a provider failure.
+
 **Common causes and fixes:**
 
 ---
@@ -16,7 +18,7 @@
 ### Cause: Demeter UTxORPC stream failure
 
 **Symptoms:**
-- `scannerLambda.error`, `scannerLambda.demeterDeadlineReached`, or `scannerLambda.demeterRollback`
+- `scannerLambda.demeterDeadlineReached`, `scannerLambda.demeterRollback`, or a `scannerLambda.error` whose stack or breadcrumbs point to the Demeter stream
 - `currentSlot` remains on the last complete block
 - Logs mention a missing intersection, non-contiguous block height, conflicting tip hash, or missing payload field
 

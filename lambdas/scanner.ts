@@ -6,18 +6,19 @@ const isSelfHostedScannerRuntime = () => {
 
 const isFunctionUrlEvent = (event: any): boolean => Boolean(event?.requestContext?.http);
 
-const logScannerBootstrapFailure = (error: unknown) => {
+// Keep the entrypoint logger independent of the runtime imports that can fail here.
+const logScannerFailure = (error: unknown, bootstrap: boolean) => {
     const message = error instanceof Error ? error.message : `${error}`;
     const stack = error instanceof Error ? error.stack : undefined;
     console.error(JSON.stringify({
         category: 'ERROR',
-        event: 'scannerLambda.bootstrapFailure',
-        message: `Scanner bootstrap failed: ${message}`,
+        event: bootstrap ? 'scannerLambda.bootstrapFailure' : 'scannerLambda.error',
+        message: `${bootstrap ? 'Scanner bootstrap failed' : 'Error in scanner lambda'}: ${message}`,
         stack
     }));
 };
 
-const buildScannerBootstrapFailureResponse = (event: any) => {
+const buildScannerFailureResponse = (event: any, bootstrap: boolean) => {
     if (!isFunctionUrlEvent(event)) return undefined;
     return {
         isBase64Encoded: false,
@@ -25,18 +26,8 @@ const buildScannerBootstrapFailureResponse = (event: any) => {
         headers: {
             'content-type': 'application/json'
         },
-        body: JSON.stringify({ message: 'Scanner bootstrap failed' })
+        body: JSON.stringify({ message: bootstrap ? 'Scanner bootstrap failed' : 'Scanner execution failed' })
     };
-};
-
-const runScannerEntrypoint = async <T>(event: any, run: () => Promise<T>) => {
-    try {
-        return await run();
-    } catch (error) {
-        if (!isSelfHostedScannerRuntime()) throw error;
-        logScannerBootstrapFailure(error);
-        return buildScannerBootstrapFailureResponse(event);
-    }
 };
 
 const validateScannerEnvironment = async () => {
@@ -44,11 +35,20 @@ const validateScannerEnvironment = async () => {
     return validatePlaintextStartup();
 };
 
-export const lambdaHandler = async (event: any, context: any) => runScannerEntrypoint(event, async () => {
-    await validateScannerEnvironment();
-    const { lambdaHandler: scannerLambdaHandler } = await import('./scanner.app');
-    return scannerLambdaHandler(event, context);
-});
+export const lambdaHandler = async (event: any, context: any) => {
+    let bootstrap = true;
+    try {
+        await validateScannerEnvironment();
+        const { lambdaHandler: scannerLambdaHandler } = await import('./scanner.app');
+        bootstrap = false;
+        return await scannerLambdaHandler(event, context);
+    } catch (error) {
+        const selfHosted = isSelfHostedScannerRuntime();
+        if (selfHosted || !bootstrap) logScannerFailure(error, bootstrap);
+        if (!selfHosted) throw error;
+        return buildScannerFailureResponse(event, bootstrap);
+    }
+};
 
 export const Internal = {
     checkRollback: async (...args: Parameters<ScannerApp['Internal']['checkRollback']>) => {

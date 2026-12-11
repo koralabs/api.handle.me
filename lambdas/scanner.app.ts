@@ -1494,8 +1494,7 @@ const scan = async () => {
             });
             return false;
         }
-        Logger.log({ message: `Error in scanner lambda: ${error.message}`, category: LogCategory.ERROR, event: 'scannerLambda.error' });
-        throw error;
+        throw error; // The entrypoint reports an unhandled scanner execution error once.
     } finally {
         // Rebuild whenever currentSlot changed this invocation — the scan loop
         // advances currentSlot and IndexNames.HANDLE per-block, so any exit
