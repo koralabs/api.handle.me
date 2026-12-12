@@ -11,6 +11,7 @@ export interface MarketplaceListingViewModel {
     payoutAddress: string;
     price: number;
     slotNumber: number;
+    image?: string;
 }
 
 export interface MarketplaceListingFilters {
