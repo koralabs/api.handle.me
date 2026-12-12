@@ -1545,6 +1545,9 @@ components:
           type: integer
           minimum: 0
           description: Slot of the current listing UTxO.
+        image:
+          type: string
+          description: Indexed artwork URL, omitted when no artwork is recorded.
     Error:
       type: object
       description: |
