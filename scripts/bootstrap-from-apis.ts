@@ -7,6 +7,8 @@ import { checkNameLabel } from '@koralabs/kora-labs-common/utils/crypto';
 import { decodeCborToJson } from '@koralabs/kora-labs-common/utils/cbor';
 import { GHOST_HANDLES } from '../utils/snapshotVerification';
 import { SnapshotVerification, VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
+import { blockfrostApiCall } from '../utils/helpers';
+import { getPreviewDemeterRestConfig } from '../utils/previewDemeterRestConfig';
 
 // ---------- config ----------
 
@@ -14,8 +16,9 @@ const NETWORK = ((process.env.NETWORK || 'preview').toLowerCase()) as Network;
 
 const KOIOS_HIGH = (process.env.KOIOS_API_BEARER_TOKEN ?? '').replace(/^['"]|['"]$/g, '');
 const KOIOS_LOW = (process.env.KOIOS_API_BEARER_TOKEN_LOW ?? '').replace(/^['"]|['"]$/g, '');
-const BF_HIGH = process.env.BLOCKFROST_API_KEY ?? '';
-const BF_LOW = process.env.BLOCKFROST_API_KEY_LOW ?? '';
+const preview = NETWORK === 'preview';
+const BF_HIGH = preview ? getPreviewDemeterRestConfig().apiKey : process.env.BLOCKFROST_API_KEY ?? '';
+const BF_LOW = preview ? '' : process.env.BLOCKFROST_API_KEY_LOW ?? '';
 
 if (!KOIOS_HIGH) throw new Error('KOIOS_API_BEARER_TOKEN is required');
 if (!BF_HIGH) throw new Error('BLOCKFROST_API_KEY is required');
@@ -92,7 +95,7 @@ const koiosFetch = async (path: string, init: { method?: string; body?: string; 
 
 const blockfrostFetch = async (path: string, token: string = BF_HIGH): Promise<any> => {
     return withNetworkRetry(`blockfrost ${path}`, async () => {
-        const r = await fetch(`${BF_BASE}/${path}`, {
+        const r = preview ? await blockfrostApiCall(path) : await fetch(`${BF_BASE}/${path}`, {
             headers: { project_id: token },
             signal: AbortSignal.timeout(30_000)
         });

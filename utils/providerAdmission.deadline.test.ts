@@ -126,7 +126,7 @@ it('rejects a future script-metadata pacing slot and preserves the budget signal
     const caught = helpers.fetchBlockfrostTxInfo('tx', admission(epoch + 250)).catch(error => error);
     await jest.advanceTimersByTimeAsync(1000);
     expect(await caught).toMatchObject({ code: 'REQUEST_DEADLINE_EXCEEDED' });
-    expect(paths).toEqual(['/api/v0/txs/tx', '/api/v0/txs/tx/utxos', '/api/v0/scripts/script/cbor']);
+    expect(paths).toEqual(['/txs/tx', '/txs/tx/utxos', '/scripts/script/cbor']);
 });
 
 // Invariant: mint metadata read failures halt instead of persisting empty successful data.
@@ -159,7 +159,7 @@ it('keeps a real CBOR 404 as absent without requesting or inventing language', a
     const pending = helpers.fetchBlockfrostTxInfo('tx');
     await jest.advanceTimersByTimeAsync(1000);
     expect((await pending).outputs[0].reference_script).toBeNull();
-    expect(paths.includes('/api/v0/scripts/script')).toBe(false);
+    expect(paths.includes('/scripts/script')).toBe(false);
 });
 
 // Invariant: cross-bundle budget signals are never confused with legitimate HTTP absence.

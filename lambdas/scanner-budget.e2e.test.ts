@@ -49,17 +49,17 @@ const providerBoundary = (clock: { now: number }, requests: RequestRecord[], exp
         const url = new URL(String(input));
         requests.push({ path: url.pathname, at: clock.now });
         let data: unknown;
-        if (url.hostname.endsWith('.blockfrost.io')) {
-            if (url.pathname === '/api/v0/blocks/latest') data = { height: 5000, slot: 1000, hash: 'budget-tip' };
-            else if (url.pathname === '/api/v0/blocks/budget-anchor/next') {
+        if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
+            if (url.pathname === '/blocks/latest') data = { height: 5000, slot: 1000, hash: 'budget-tip' };
+            else if (url.pathname === '/blocks/budget-anchor/next') {
                 data = [{ hash: 'budget-block', slot: 201, confirmations: 21, tx_count: expireAt ? 1 : 0 }];
-            } else if (url.pathname === '/api/v0/blocks/budget-block/next') data = [];
+            } else if (url.pathname === '/blocks/budget-block/next') data = [];
             // These valid responses expose an incorrect post-deadline fallback;
             // the test must fail on the extra HTTP, not on malformed fixtures.
-            else if (url.pathname === '/api/v0/blocks/budget-block/txs') data = [];
-            else if (url.pathname === '/api/v0/txs/budget-tx') data = { block: 'budget-block', slot: 201, block_height: 5000, asset_mint_or_burn_count: 0 };
-            else if (url.pathname === '/api/v0/txs/budget-tx/utxos') data = { inputs: [], outputs: [] };
-            else if (url.pathname === '/api/v0/scripts/datum/budget-datum/cbor') data = { cbor: 'd87980' };
+            else if (url.pathname === '/blocks/budget-block/txs') data = [];
+            else if (url.pathname === '/txs/budget-tx') data = { block: 'budget-block', slot: 201, block_height: 5000, asset_mint_or_burn_count: 0 };
+            else if (url.pathname === '/txs/budget-tx/utxos') data = { inputs: [], outputs: [] };
+            else if (url.pathname === '/scripts/datum/budget-datum/cbor') data = { cbor: 'd87980' };
         } else if (url.hostname.endsWith('.koios.rest')) {
             const endpoint = url.pathname.split('/').at(-1);
             if (endpoint === 'tip') return new Response('[]', { status: 429, headers: { 'Retry-After': '3600' } });
@@ -129,7 +129,7 @@ it('leaves an unadmittable provider hold without outliving Fn or clearing its fl
         assertResumable(runtime);
         // Both invocations run immediately against Redis' real60s TTL. Removing
         // the outer release would skip the second before any provider work.
-        expect(requests.filter((request) => request.path === '/api/v0/blocks/latest')).toHaveLength(2);
+        expect(requests.filter((request) => request.path === '/blocks/latest')).toHaveLength(2);
         expect(Number(runtime.store.redisClientCall('customCommand', ['PTTL', getApiScannerLeaseKey()]))).toBe(-2);
         expect(requests.filter((request) => request.path.startsWith('/api/v1/'))).toEqual([
             { path: '/api/v1/tip', at: start }
@@ -206,10 +206,10 @@ const assertRollbackUnchanged = (before: Awaited<ReturnType<typeof prepareRollba
 const rollbackBoundary = (clock: { now: number }, asset: (at: number) => Promise<Response>) =>
     jest.spyOn(global, 'fetch').mockImplementation(async input => {
         const url = new URL(String(input));
-        if (url.hostname.endsWith('.blockfrost.io')) {
-            if (url.pathname === '/api/v0/blocks/latest') return new Response(JSON.stringify({ height: 5000, slot: 1000, hash: 'budget-tip' }));
-            if (url.pathname === '/api/v0/blocks/budget-anchor/next') return new Response('[]');
-            if (url.pathname === '/api/v0/blocks/2840/next') return new Response(JSON.stringify([
+        if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
+            if (url.pathname === '/blocks/latest') return new Response(JSON.stringify({ height: 5000, slot: 1000, hash: 'budget-tip' }));
+            if (url.pathname === '/blocks/budget-anchor/next') return new Response('[]');
+            if (url.pathname === '/blocks/2840/next') return new Response(JSON.stringify([
                 { hash: 'canonical-budget-predecessor', slot: 90, confirmations: 20, tx_count: 0 },
                 { hash: 'canonical-budget-head', slot: 140, confirmations: 19, tx_count: 0 }
             ]));
@@ -241,7 +241,7 @@ it.each(['deadline', 'provider'] as const)('rollback %s stops queued assets, pre
         expect(starts).toHaveLength(1);
         assertRollbackUnchanged(before);
         expect(Number(store.redisClientCall('customCommand', ['PTTL', getApiScannerLeaseKey()]))).toBe(-2);
-        const latest = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/api/v0/blocks/latest').length;
+        const latest = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/blocks/latest').length;
         expect(latest()).toBe(2);
         // No real60s elapse (Redis' clock is not the controlled JS clock).
         await runtime.handler({} as ALBEvent, {} as Context);
@@ -293,7 +293,7 @@ it('rollback drains a started asset read before lease release while stopping lat
     }
     assertRollbackUnchanged(before);
     expect(Number(store.redisClientCall('customCommand', ['PTTL', getApiScannerLeaseKey()]))).toBe(-2);
-    const latest = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/api/v0/blocks/latest').length;
+    const latest = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/blocks/latest').length;
     expect(latest()).toBe(2);
     // A fresh immediate invocation is independently admitted, not TTL recovery.
     fetch.mockImplementation(async input => {
