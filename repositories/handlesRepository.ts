@@ -714,7 +714,8 @@ export class HandlesRepository {
                 holder,
                 payoutAddress,
                 price,
-                slotNumber: utxo.slot
+                slotNumber: utxo.slot,
+                ...(handle.image && { image: handle.image })
             };
         } catch {
             return null;
