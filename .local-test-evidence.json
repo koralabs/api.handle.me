@@ -1,6 +1,6 @@
 {
-  "commit": "377c8706c287990c9cc0b2f51da204855e3ce578",
+  "commit": "2899939806f5bde7a8dd5154431dbdc2c600a72b",
   "result": "pass",
-  "command": "/tmp/api-gate.sh",
-  "at": "2026-12-03T00:13:33Z"
+  "command": "Node 26.7.0: npm test; scoped unit check of final entrypoint fixture and provider contracts; tsc --noEmit; deploy-env guard; npm run build:lambda",
+  "at": "2026-12-12T00:10:15Z"
 }

@@ -329,10 +329,10 @@ describe('Scanner lambda e2e', () => {
             const body = init?.body ? JSON.parse(String(init.body)) : null;
             requests.push({ path: url.pathname, method: init?.method ?? 'GET', body });
             let result: unknown;
-            if (url.hostname.endsWith('.blockfrost.io')) {
-                if (url.pathname === '/api/v0/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
-                else if (url.pathname === '/api/v0/blocks/provider_block/next') result = [];
-                else if (url.pathname === '/api/v0/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];
+            if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
+                if (url.pathname === '/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
+                else if (url.pathname === '/blocks/provider_block/next') result = [];
+                else if (url.pathname === '/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];
             } else if (url.hostname.endsWith('.koios.rest')) {
                 if (url.pathname === '/api/v1/block_txs') result = [{ block_hash: 'provider_block', tx_hash: 'rollback_tx' }];
                 else if (url.pathname === '/api/v1/tx_info') result = [{

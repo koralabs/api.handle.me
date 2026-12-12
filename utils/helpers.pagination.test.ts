@@ -3,7 +3,7 @@ jest.mock('@koralabs/kora-labs-common', () => ({
     delay: jest.fn().mockResolvedValue(undefined)
 }));
 
-import { Logger, NETWORK } from '@koralabs/kora-labs-common';
+import { Logger } from '@koralabs/kora-labs-common';
 import { blockfrostApiCall, fetchPaginatedResults, fetchTxList } from './helpers';
 
 const jsonResponse = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -26,24 +26,39 @@ describe('helpers pagination tests', () => {
         jest.restoreAllMocks();
     });
 
-    it('blockfrostApiCall should call expected endpoint and headers', async () => {
+    it('fetches a Preview tip through Demeter using its own port key, never the hosted key', async () => {
         process.env.BLOCKFROST_API_KEY = 'test-key';
-        const fetchMock = jest.fn().mockResolvedValue(jsonResponse({}));
+        const tip = { slot: 42, height: 3, hash: 'a'.repeat(64) };
+        const fetchMock = jest.fn().mockResolvedValue(jsonResponse(tip));
         global.fetch = fetchMock as any;
 
-        await blockfrostApiCall('blocks/latest');
+        const response = await blockfrostApiCall('blocks/latest');
+        await expect(response.json()).resolves.toEqual(tip);
 
         expect(fetchMock).toHaveBeenCalledWith(
-            `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/blocks/latest`,
+            'https://cardano-preview.blockfrost-m1.dmtr.host/blocks/latest',
             {
                 headers: {
-                    project_id: 'test-key',
+                    'dmtr-api-key': 'fixture-preview-demeter',
                     'Content-Type': 'application/json'
                 },
                 redirect: 'manual',
                 signal: expect.anything()
             }
         );
+    });
+
+    it('refuses Preview compatibility reads when only a hosted key is configured', async () => {
+        const demeterKey = process.env.DEMETER_BLOCKFROST_API_KEY;
+        delete process.env.DEMETER_BLOCKFROST_API_KEY;
+        process.env.BLOCKFROST_API_KEY = 'hosted-must-not-be-used';
+        global.fetch = jest.fn().mockRejectedValue(new Error('unexpected fallback'));
+        try {
+            await expect(blockfrostApiCall('blocks/latest')).rejects.toThrow('DEMETER_BLOCKFROST_API_KEY is required for Preview');
+            expect(global.fetch).not.toHaveBeenCalled();
+        } finally {
+            process.env.DEMETER_BLOCKFROST_API_KEY = demeterKey;
+        }
     });
 
     it('fetchPaginatedResults should return empty list on 404', async () => {
@@ -220,7 +235,7 @@ describe('helpers pagination tests', () => {
         const txHashes = ['tx-hash-1'];
         const txInfoResponse = [{ tx_hash: 'tx-hash-1', outputs: [], assets_minted: [] }];
         const fetchMock = jest.fn().mockImplementation(async (url: string) => {
-            if (url.includes('blockfrost.io')) {
+            if (new URL(url).hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
                 return jsonResponse(txHashes);
             }
 
