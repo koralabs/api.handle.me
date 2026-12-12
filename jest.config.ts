@@ -14,7 +14,7 @@ const config = {
     'globalSetup': './tests/network-setup.cjs',
     'setupFiles': ['./tests/network-setup.cjs'],
     'silent': true,
-    'testPathIgnorePatterns': ['\\.e2e\\.test\\.ts$']
+    'testPathIgnorePatterns': ['<rootDir>/tmp/', '\\.e2e\\.test\\.ts$']
 
 }
 export default config
