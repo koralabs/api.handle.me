@@ -1,6 +1,6 @@
 {
-  "commit": "2899939806f5bde7a8dd5154431dbdc2c600a72b",
+  "commit": "02dbaccfd9336b8d38b18460444850f982a712da",
   "result": "pass",
-  "command": "Node 26.7.0: npm test; scoped unit check of final entrypoint fixture and provider contracts; tsc --noEmit; deploy-env guard; npm run build:lambda",
-  "at": "2026-12-12T00:10:15Z"
+  "command": "env NETWORK=preview npm run test:unit",
+  "at": "2026-12-12T01:42:56Z"
 }
