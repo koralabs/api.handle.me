@@ -230,12 +230,14 @@ Fallback reads preserve the original `Response` contract and carry deadline admi
 ## Marketplace Listing Read Contract
 
 `GET /marketplace/listings` returns a JSON array of `MarketplaceListingViewModel` records,
-matching the marketplace BFF's `MarketAsset[]` contract. Each record includes `assetName`,
+matching the marketplace BFF's listing response contract. Each record includes `assetName`,
 `assetNameHex` (full on-chain asset name), `assetLabel` (empty for legacy, CIP-67 label hex
 for 222 owner tokens), `policyId`, `utxo` (including raw datum CBOR), `holder`,
-`payoutAddress`, `price`, and `slotNumber`. `price` is the sum of datum payouts in lovelace,
+`payoutAddress`, `price`, and `slotNumber`. `image` is included when the indexed Handle has an artwork URL; no separate metadata lookup is made. `price` is the sum of datum payouts in lovelace,
 excluding marketplace fees; `payoutAddress` is the first payout destination. Results are
 sorted by handle name, without pagination, and `X-Total-Count` is the filtered array size.
+
+The [marketplace artwork journey](../../../marketplace.handle.me/docs/spec/spec.md#local-browser-journeys) starts `tests/fixtures/serve-marketplace.ts` with the test network guard. This loopback-only fixture serves the real listings route with in-memory records shared with the API route tests; it never reads or writes chain state.
 
 The dynamically loaded marketplace route/controller reads `HandlesRepository`. Script
 metadata is resolved locally from all deployed `mkpl<ordinal>@handlecontract` subhandles
