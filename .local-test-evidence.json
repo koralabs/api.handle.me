@@ -1,6 +1,6 @@
 {
-  "commit": "377c8706c287990c9cc0b2f51da204855e3ce578",
+  "commit": "1447504b3fdf9d20450e2061b136810cec4ea206",
   "result": "pass",
-  "command": "/tmp/api-gate.sh",
-  "at": "2026-12-03T00:13:33Z"
+  "command": "env NETWORK=preview npm run test:unit",
+  "at": "2026-12-12T03:27:35Z"
 }
