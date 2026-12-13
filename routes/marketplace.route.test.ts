@@ -1,7 +1,7 @@
 import { AssetNameLabel, bech32AddressFromHashes, buildHolderInfo, IApiStore, IndexNames, StoredHandle, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import request from 'supertest';
 import App from '../app';
-import { datumWith, listingAddress, marketplaceFixture, oldListingAddress, owner, payoutAddress, policy, seller, sellerEnterprise, sellerStake, stake, testnet, validator } from '../tests/fixtures/marketplace';
+import { datumWith, listingAddress, listingTxId, marketplaceFixture, oldListingAddress, owner, payoutAddress, policy, seller, sellerEnterprise, sellerStake, stake, testnet, validator } from '../tests/fixtures/marketplace';
 
 let store: ReturnType<typeof marketplaceFixture>['store'];
 let addListing: ReturnType<typeof marketplaceFixture>['addListing'];
@@ -37,7 +37,7 @@ describe('GET /marketplace/listings', () => {
             assetName: 'alpha', assetNameHex: `${AssetNameLabel.LBL_222}${Buffer.from('alpha').toString('hex')}`,
             assetLabel: AssetNameLabel.LBL_222, policyId: policy, holder: sellerStake,
             payoutAddress, price: 5_000_000, slotNumber: 900, image,
-            utxo: { id: 'alpha#0', tx_id: 'alpha', index: 0, slot: 900, blockHash: 'block', blockNum: 1,
+            utxo: { id: `${listingTxId('alpha')}#0`, tx_id: listingTxId('alpha'), index: 0, slot: 900, blockHash: 'block', blockNum: 1,
                 address: listingAddress, lovelace: 2_000_000, datum: listingDatum }
         });
         expect(res.body[1]).not.toHaveProperty('image');
@@ -93,12 +93,12 @@ describe('GET /marketplace/listings', () => {
         addListing('negative-price', listingAddress, await datumWith([-1]));
         addListing('unsafe-price', listingAddress, (await datumWith([3_000_000])).replace('1a002dc6c0', '1b0020000000000000'));
         addListing('overflow-total', listingAddress, (await datumWith([3_000_000, 1])).replace('1a002dc6c0', '1b001fffffffffffff'));
-        addListing('no-utxo'); store.hashes.delete(store.key(IndexNames.UTXO, 'no-utxo#0'));
+        addListing('no-utxo'); store.hashes.delete(store.key(IndexNames.UTXO, `${listingTxId('no-utxo')}#0`));
         addListing('wallet', seller);
         addListing('wrong-script', bech32AddressFromHashes('dd'.repeat(28), 'script', stake, 'key', 'addr', testnet));
         addListing('reference', listingAddress, listingDatum, AssetNameLabel.LBL_100);
         addListing('wrong-asset');
-        const wrongAsset = store.hashes.get(store.key(IndexNames.UTXO, 'wrong-asset#0')) as UTxOWithTxInfo;
+        const wrongAsset = store.hashes.get(store.key(IndexNames.UTXO, `${listingTxId('wrong-asset')}#0`)) as UTxOWithTxInfo;
         wrongAsset.handles = [[policy, ['deadbeef']]];
         const res = await request(app.getServer()).get('/marketplace/listings');
         expect(res.status).toBe(200);
