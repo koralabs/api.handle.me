@@ -29,7 +29,15 @@ function fixture() {
         if (cmd === 'scard') return db.get(args[0])?.size ?? 0;
         if (cmd === 'snapshotClaim') return true; // Real atomic admission is exercised against Valkey in workers/snapshotTransactions.node-test.mjs.
         if (cmd === 'snapshotRelease') return 1;
-        if (cmd === 'scan') return ['0', [...db.keys()]];
+        if (cmd === 'scan') return ['0', [...db.keys()].filter(key => key.startsWith(args[1].match.slice(0, -1)))];
+        if (cmd === 'snapshotDropStage') { for (const key of [...db.keys()]) if (key.startsWith(`${args[0]}:`)) db.delete(key); return 1; }
+        // The real fenced swap is exercised against Valkey by the loopback HTTP harness; here it only moves this owner's staged keys.
+        if (cmd === 'snapshotPublish') {
+            const { liveTag, stageTag, liveRoots } = args[0];
+            for (const key of [...db.keys()]) if (liveRoots.some((root: string) => key === root || key.startsWith(`${root}:`))) db.delete(key);
+            for (const key of [...db.keys()]) if (key.startsWith(`${stageTag}:`)) { db.set(`${liveTag}:${key.slice(stageTag.length + 1)}`, db.get(key)); db.delete(key); }
+            return 1;
+        }
         if (cmd === 'hset') { db.set(args[0], { ...db.get(args[0]), ...args[1] }); return 1; }
         if (cmd === 'del') { for (const key of args[0]) db.delete(key); return args[0].length; }
         if (cmd === 'sadd') { const value = db.get(args[0]) ?? new Set(); for (const item of args[1]) value.add(item); db.set(args[0], value); return 1; }
@@ -53,12 +61,13 @@ afterEach(() => { global.fetch = originalFetch; unregisterSnapshotScannerOwner('
 
 // Invariant: late invalid DTOs cannot erase old data or metrics, even with valid publisher metadata.
 // Restoring clear-before-fetch makes these exact-image assertions fail.
-it.each(['schema', 'root', 'late-utxo', 'mint-data', 'decode', 'resume404', 'fresh404-with-original'])('preserves the complete original on %s rejection', async kind => {
+it.each(['schema', 'root', 'late-utxo', 'numeric-datum', 'mint-data', 'decode', 'resume404', 'fresh404-with-original'])('preserves the complete original on %s rejection', async kind => {
     const f = fixture();
     const value: any = snapshot();
     if (kind === 'schema') value.utxoSchemaVersion = 2;
     if (kind === 'root') { delete value.verification.snapshotMptRootHash; delete value.verification.chainMptRootHash; }
     if (kind === 'late-utxo') value.utxos.push({ ...value.utxos[0], id: 'late', lovelace: -1 });
+    if (kind === 'numeric-datum') value.utxos[0].datum = 49626967706170610000; // precision-lossy JSON number, not the CBOR hex string
     if (kind === 'mint-data') value.mintingData.alpha = [{ txHash: 'bad', created_slot: 10 }];
     f.respond(value);
     if (kind === 'decode') global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => Buffer.from('bad gzip') });
