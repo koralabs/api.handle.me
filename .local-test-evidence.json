@@ -1,6 +1,6 @@
 {
-  "commit": "fcc652149dda7a1fab06cf40c73ce5db142bd22e",
+  "commit": "a1abc3456c8c480c8bf8514ac8f08b1ee8c305cf",
   "result": "pass",
-  "command": "env NETWORK=preview npm run test:unit",
-  "at": "2026-12-13T03:44:22Z"
+  "command": "scripts/local-tests.sh",
+  "at": "2026-12-13T18:40:23Z"
 }
