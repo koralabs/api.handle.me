@@ -89,6 +89,7 @@ Regression coverage: `lambdas/scannerBudget.test.ts` exercises cap/remaining-tim
 ### Snapshot Lambda
 - `lambdas/snapshot.ts` delegates to `lambdas/snapshot.app.ts`.
 - Snapshot generation forces `ENABLE_OGMIOS_SCANNING=false`, waits for active lambda locks to clear, reads indexed UTxOs + mint data from Valkey, builds chain-verification metadata, uploads the compressed snapshot to the fixed startup key in S3, archives a timestamped copy, and deletes archived snapshots older than 5 days.
+- The `.gz` suffix is historical: snapshot bodies are zlib-wrapped DEFLATE. UTxO inline datum hex stays text even when it is all digits. Matching embedded roots do not validate the full payload; the reimport reader rejects malformed UTxOs before changing the cache.
 - Snapshot payloads also include the `scanned_blocks` ledger filtered to `<= lastSlot` so the scanner's rollback-check drift detection is accurate immediately after an S3 reimport. See [index-model.md](./index-model.md#snapshot-and-schema-behavior) for the full snapshot/reimport flow.
 
 ### Valkey Utility Lambda

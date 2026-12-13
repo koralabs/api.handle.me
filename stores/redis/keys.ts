@@ -2,7 +2,21 @@ import { IndexNames, NETWORK } from '@koralabs/kora-labs-common';
 
 const normalizeNetwork = (network = NETWORK) => `${network}`.toLowerCase();
 
-export const getApiCacheTag = (network = NETWORK) => `{api:${normalizeNetwork(network)}}`;
+// A snapshot import replays into a private prefix that keeps the same Valkey hash tag (same slot for WATCH/EVAL/RENAME)
+// but sits outside getApiNamespaceScanPattern(), so live readers and scans never see it. The replay is fully synchronous.
+let snapshotStagePrefix: string | undefined;
+export const getApiStagingTag = (owner: string) => `stage:{api:${normalizeNetwork()}}:${owner}`;
+export const getApiStagingScanPattern = () => `stage:{api:${normalizeNetwork()}}:*`;
+export const withSnapshotStage = <T>(owner: string, replay: () => T): T => {
+    snapshotStagePrefix = getApiStagingTag(owner);
+    try {
+        return replay();
+    } finally {
+        snapshotStagePrefix = undefined;
+    }
+};
+
+export const getApiCacheTag = (network = NETWORK) => (snapshotStagePrefix && network === NETWORK ? snapshotStagePrefix : `{api:${normalizeNetwork(network)}}`);
 
 export const getApiCacheKey = (suffix: string, network = NETWORK) => `${getApiCacheTag(network)}:${suffix}`;
 

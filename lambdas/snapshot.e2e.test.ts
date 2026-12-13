@@ -101,6 +101,9 @@ describe('Snapshot lambda e2e', () => {
         const network = `${process.env.NETWORK ?? 'preview'}`.toLowerCase();
         const ghosts = GHOST_HANDLES[network] ?? [];
         const rootHash = await buildHandleSetMptRootHash(['papagoose', mintingDataHandleName], ghosts);
+        const datum = '49626967706170610000';
+        const fixture = buildMintedUTxO();
+        store.setHashOnIndex(IndexNames.UTXO, fixture.id, { ...fixture, datum });
 
         const result = await lambda.handler({});
 
@@ -128,6 +131,8 @@ describe('Snapshot lambda e2e', () => {
         );
         const uploadedBody = (sendSpy.mock.calls[0]?.[0] as { Body: Buffer }).Body;
         const uploadedSnapshot = JSON.parse(inflateSync(uploadedBody).toString('utf8'));
+        // The stored archive must preserve the original CBOR bytes through the batch getter.
+        expect(uploadedSnapshot.utxos).toEqual([expect.objectContaining({ id: fixture.id, datum })]);
         expect(uploadedSnapshot.verification).toEqual(expect.objectContaining({
             verifiedAgainstChain: true,
             snapshotMptRootHash: rootHash,
