@@ -1,6 +1,6 @@
 {
-  "commit": "fcc652149dda7a1fab06cf40c73ce5db142bd22e",
+  "commit": "61057401f4ba7f32dd4fb0a379168c4e58f64960",
   "result": "pass",
-  "command": "env NETWORK=preview npm run test:unit",
-  "at": "2026-12-13T03:44:22Z"
+  "command": "env NETWORK=preview bash -c ./.github/scripts/test-deploy-env-guard.sh && npm ci --no-audit --no-fund && npm run test:unit",
+  "at": "2026-12-15T17:31:04Z"
 }
