@@ -30,6 +30,7 @@ const KOIOS_REQUEST_TIMEOUT_MS = 20_000;
 const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 
 const blockfrost = createProviderLimiter();
+let previewDemeterRestObserved = false;
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
     const network = NETWORK.toLowerCase();
@@ -42,6 +43,10 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     const url = `${baseUrl}/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
+    if (demeter && response.ok && !previewDemeterRestObserved) {
+        previewDemeterRestObserved = true;
+        Logger.log({ message: 'Preview chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'previewDemeterRest.observed' });
+    }
     // Observe body hints without consuming the Response returned to callers.
     // Header registration already ran directly on the fetch promise.
     try {
