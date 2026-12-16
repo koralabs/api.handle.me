@@ -38,7 +38,12 @@ export const getApiMetricsKey = (network = NETWORK) => getApiCacheKey('metrics',
 
 export const getApiScannerLeaseKey = (network = NETWORK) => getApiCacheKey('scanner:lease', network);
 
+export const getApiScannerPublicationKey = (network = NETWORK) => getApiCacheKey('scanner:publication_pending', network);
+
 export const getApiScannerRecoveryKey = (network = NETWORK) => getApiCacheKey('scanner:recovery', network);
+
+// Changes atomically with each admitted snapshot, including one that retains the same cursor.
+export const getApiSnapshotGenerationKey = (network = NETWORK) => getApiCacheKey('snapshot_loader:generation', network);
 
 export const getApiMptRootHashKey = (network = NETWORK) => getApiCacheKey('mpt_root_hash', network);
 
@@ -57,3 +62,5 @@ export const getApiRegistryLabelsKey = (network = NETWORK) => getApiCacheKey('re
 // truly-missed canonical blocks (vs. blocks we correctly scanned but that had no handle
 // activity, which would otherwise be false positives for missed-block drift detection).
 export const getApiScannedBlocksKey = (network = NETWORK) => getApiCacheKey('scanned_blocks', network);
+// Full-removal burns by (slot, block, name): lets a Preview rewind find Handles a rolled-back block burned, which leave no orphan UTxO.
+export const getApiHandleBurnsKey = (network = NETWORK) => getApiCacheKey('handle_burns', network);

@@ -1,5 +1,6 @@
 import { CardanoTxEvent } from '@utxorpc/sdk';
-import { consumeCompleteDemeterBlocks, convertDemeterTx, DemeterBlock, DemeterRollbackError, getDemeterConfig, isDemeterScannerEnabled } from './utxorpc.service';
+import { cardano } from '@utxorpc/spec';
+import { consumeCompleteDemeterBlocks, convertDemeterTx, DemeterBlock, DemeterRollbackError, DemeterSourceProofError, getDemeterConfig, isDemeterScannerEnabled, scanDemeterBlocks } from './utxorpc.service';
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
 const hash = (byte: string) => bytes(byte.repeat(64));
@@ -105,9 +106,27 @@ describe('Demeter UTxORPC conversion', () => {
     });
 
     it('excludes failed transactions instead of indexing collateral-era outputs or mint data', () => {
-        // Invariant: failed on-chain transactions never mutate Handle state.
-        // Failure caught: removing the successful check makes this negative control return an indexable transaction.
+        // This converter currently drops failed transactions; collateral effects can still affect Handle state.
+        // Removing the successful check makes this synthetic failure return an indexable normal transaction.
         expect(convertDemeterTx(tx('1', { successful: false }), block(100, 50, '2'))).toBeNull();
+    });
+
+    it('the installed protobuf decoder defaults an omitted successful flag to false', () => {
+        // This local generated schema cannot distinguish an omitted proto3 scalar from false on the wire.
+        // A decoder that stops defaulting this field would change the converter's treatment of omitted values.
+        const omitted = cardano.Tx.fromBinary(new Uint8Array());
+        const explicitFalse = new cardano.Tx({ successful: false });
+        expect(omitted.successful).toBe(false);
+        expect(explicitFalse.toBinary()).toEqual(new Uint8Array());
+        expect(convertDemeterTx(omitted, block(100, 50, '2'))).toBeNull();
+    });
+
+    it('currently converts a plain transaction whose success flag is absent, without establishing collateral semantics', () => {
+        // This records the converter's behavior, not an assertion that absent validity means success.
+        // Changing the converter to reject missing success causes this characterization to fail.
+        const converted = convertDemeterTx(tx('1', { successful: undefined }), block(100, 50, '2'));
+        expect(converted?.inputs).toEqual([{ tx_hash: 'a'.repeat(64), tx_index: 2 }]);
+        expect(converted?.assets_minted[0].quantity).toBe('1');
     });
 
     it('fails closed for unsupported reference-script versions', () => {
@@ -120,7 +139,40 @@ describe('Demeter UTxORPC conversion', () => {
     });
 });
 
+describe('filtered Demeter admission', () => {
+    it('refuses unproven filtered streams before connecting or applying blocks', async () => {
+        // Invariant: a filtered WatchTx without complete contents and ancestry proof cannot advance the scanner.
+        // Removing the guard reaches configuration/provider initialization and yields a different error or calls onBlock.
+        const onBlock = jest.fn();
+        await expect(scanDemeterBlocks({ slot: 100, hash: 'a'.repeat(64) }, [policy], 1000, onBlock))
+            .rejects.toBeInstanceOf(DemeterSourceProofError);
+        expect(onBlock).not.toHaveBeenCalled();
+        await expect(scanDemeterBlocks({ slot: 100, hash: 'a'.repeat(64) }, [], 1000, onBlock))
+            .rejects.toThrow('at least one policy');
+    });
+});
+
 describe('Demeter complete-block buffering', () => {
+    it('currently drops decoded unsuccessful collateral data from a buffered block', async () => {
+        // This characterizes an unsafe direct consumer, not a proof that discarded collateral is irrelevant.
+        // A true success flag in the negative control is instead emitted as a normal transaction.
+        const input = new cardano.TxInput({ txHash: hash('a'), outputIndex: 2 });
+        const failed = new cardano.Tx({ hash: hash('1'), successful: false,
+            collateral: new cardano.Collateral({ collateral: [input] }) });
+        const decoded = cardano.Tx.fromBinary(failed.toBinary());
+        expect(decoded.collateral?.collateral[0].outputIndex).toBe(2);
+        const run = async (transaction: cardano.Tx) => {
+            const committed: DemeterBlock[] = [];
+            const event = { action: 'apply', Block: block(100, 50, '2'), Tx: transaction } as unknown as CardanoTxEvent;
+            await consumeCompleteDemeterBlocks(events([event, idle(120, 51, '4')]),
+                { slot: 120, hash: '4'.repeat(64) }, async value => { committed.push(value); });
+            return committed[0].transactions;
+        };
+        expect(await run(decoded)).toEqual([]);
+        expect((await run(new cardano.Tx({ hash: hash('1'), successful: true, inputs: [input] })))[0].inputs)
+            .toEqual([{ tx_hash: 'a'.repeat(64), tx_index: 2 }]);
+    });
+
     it('commits matching transactions in stream order only after the following block begins', async () => {
         // Invariant: all matching transactions from one block are committed atomically and in chain order.
         // Failure caught: processing the first apply eagerly would expose a partial block before the second transaction arrives.
@@ -152,6 +204,68 @@ describe('Demeter complete-block buffering', () => {
             { slot: 160, hash: '5'.repeat(64) },
             async () => undefined
         )).rejects.toThrow('skipped height 51');
+    });
+
+    it.each([
+        ['contradictory duplicate', { ...apply(100, 50, '2', '1'), Tx: tx('1', { successful: false }) } as CardanoTxEvent, 'contradictory contents'],
+        ['malformed transaction hash', { ...apply(100, 50, '2', '1'), Tx: tx('1', { hash: bytes('01') }) } as CardanoTxEvent, 'invalid transaction hash']
+    ])('rejects a %s without publishing the pending block', async (_label, badEvent, message) => {
+        // Invariant: retries cannot substitute a different outcome for the same transaction identity.
+        // Removing duplicate-content or hash validation would accept the stream and publish the block.
+        const committed: DemeterBlock[] = [];
+        await expect(consumeCompleteDemeterBlocks(
+            events([apply(100, 50, '2', '1'), badEvent, idle(120, 51, '4')]),
+            { slot: 120, hash: '4'.repeat(64) },
+            async value => { committed.push(value); }
+        )).rejects.toThrow(message);
+        expect(committed).toEqual([]);
+    });
+
+    it('refuses a repeated block identity at a different height before committing it', async () => {
+        // Invariant: contradictory references cannot prove that a pending block is complete.
+        // Negative control: ignoring height in sameBlock causes this stream to reach its target and commit the contradictory block.
+        const committed: DemeterBlock[] = [];
+        await expect(consumeCompleteDemeterBlocks(
+            events([apply(100, 50, '2', '1'), idle(100, 51, '2'), idle(120, 52, '4')]),
+            { slot: 120, hash: '4'.repeat(64) },
+            async (value) => { committed.push(value); }
+        )).rejects.toThrow('repeated or regressed');
+        expect(committed).toEqual([]);
+    });
+
+    it('rejects malformed or imprecise block references before committing the pending block', async () => {
+        // Invariant: malformed heights, slots and hashes cannot establish a complete block boundary.
+        // Negative control: without safe-integer validation, a height above 2^53 is silently rounded.
+        const invalid = [
+            { slot: 120n, height: 51n, hash: bytes('01') },
+            { slot: 120n, height: 9007199254740992n, hash: hash('4') },
+            { slot: 9007199254740992n, height: 51n, hash: hash('4') }
+        ];
+        for (const BlockRef of invalid) {
+            const committed: DemeterBlock[] = [];
+            await expect(consumeCompleteDemeterBlocks(
+                events([apply(100, 50, '2', '1'), { action: 'idle', BlockRef } as CardanoTxEvent]),
+                { slot: 120, hash: '4'.repeat(64) },
+                async value => { committed.push(value); }
+            )).rejects.toThrow('invalid block reference');
+            expect(committed).toEqual([]);
+        }
+    });
+
+    it.each([
+        ['skipped target slot', idle(130, 51, '4')],
+        ['different hash at target slot', idle(120, 51, '5')],
+        ['target hash at an earlier slot', idle(110, 51, '4')]
+    ])('does not commit the pending block when the stream has %s', async (_label, boundary) => {
+        // Invariant: a conflicting or skipped target cannot prove that the pending block is safe to publish.
+        // Removing the boundary check commits the pending block or accepts the false target.
+        const committed: DemeterBlock[] = [];
+        await expect(consumeCompleteDemeterBlocks(
+            events([apply(100, 50, '2', '1'), boundary]),
+            { slot: 120, hash: '4'.repeat(64) },
+            async value => { committed.push(value); }
+        )).rejects.toThrow('did not prove the ReadTip boundary');
+        expect(committed).toEqual([]);
     });
 
     it('halts on undo without committing the incomplete block', async () => {

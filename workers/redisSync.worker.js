@@ -9,8 +9,7 @@ const hashImage = raw => Object.fromEntries((Array.isArray(raw) ? raw : Object.e
     .map(entry => [String(entry.field ?? entry.key), String(entry.value)]).sort(([a], [b]) => a.localeCompare(b)));
 const sameHash = (raw, expected) => JSON.stringify(hashImage(raw)) === JSON.stringify(hashImage(expected));
 
-// This client is private to snapshot transactions: unrelated worker requests must not
-// share WATCH state. The synchronous store sends only one snapshot request at a time.
+// Keep WATCH off the ordinary connection. The synchronous store sends one fenced request at a time.
 async function getSnapshotClient() {
     if (!snapshotClient) snapshotClient = await GlideClient.createClient({
         addresses: [{ host: REDIS_HOST, port: getRedisPort() }],
@@ -22,9 +21,13 @@ async function getSnapshotClient() {
 
 export async function claimSnapshot(client, args) {
     const { fence, scannerOriginal = fence.scannerOwner, metricsKey, progressKey, originalMetrics, originalProgress, requireEmpty, pattern, dataRoots } = args;
-    await client.watch([fence.key, fence.scannerKey, metricsKey, progressKey]);
+    const tag = metricsKey.slice(0, metricsKey.lastIndexOf(':'));
+    const snapshotTicket = `${tag}:snapshot_loader:publication_pending`;
+    const imageTicket = `${tag}:scanner:image_publication`;
+    await client.watch([fence.key, fence.scannerKey, metricsKey, progressKey, snapshotTicket, imageTicket]);
     try {
         if (await client.get(fence.key) !== null || (await client.get(fence.scannerKey) ?? null) !== scannerOriginal ||
+            await client.exists([snapshotTicket, imageTicket]) !== 0 ||
             !sameHash(await client.hgetall(metricsKey), originalMetrics) || !sameHash(await client.hgetall(progressKey), originalProgress)) return false;
         if (requireEmpty) {
             let cursor = '0';
@@ -45,9 +48,11 @@ export async function claimSnapshot(client, args) {
 }
 
 // Valkey does not roll back a script after a runtime error, so every rename source is checked before any live key changes.
-// KEYS: loader owner, scanner lease, live metrics, live progress, then staged/live RENAME pairs, then obsolete live keys.
+// KEYS: loader owner, scanner lease, live metrics, live progress, snapshot generation,
+// snapshot and image publication tickets, then staged/live RENAME pairs, then obsolete live keys.
 const PUBLISH_SCRIPT = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+if redis.call('EXISTS', KEYS[6]) ~= 0 or redis.call('EXISTS', KEYS[7]) ~= 0 then return -2 end
 local expected = cjson.decode(ARGV[4])
 local function matches(key, fields)
   local n = 0
@@ -58,17 +63,18 @@ local function matches(key, fields)
   return redis.call('HLEN', key) == n
 end
 if not matches(KEYS[3], expected.originalMetrics) or not matches(KEYS[4], expected.originalProgress) then return -1 end
-local last = 4 + 2 * tonumber(ARGV[3])
-for i = 5, last, 2 do
+local last = 7 + 2 * tonumber(ARGV[3])
+for i = 8, last, 2 do
   if redis.call('EXISTS', KEYS[i]) ~= 1 then return -1 end
 end
 for i = last + 1, #KEYS do redis.call('DEL', KEYS[i]) end
-for i = 5, last, 2 do redis.call('RENAME', KEYS[i], KEYS[i + 1]) end
+for i = 8, last, 2 do redis.call('RENAME', KEYS[i], KEYS[i + 1]) end
 redis.call('DEL', KEYS[4])
+redis.call('SET', KEYS[5], ARGV[1])
 return 1
 `;
 
-async function publishSnapshot(client, fence, args) {
+export async function publishSnapshot(client, fence, args) {
     const { liveTag, stageTag, liveRoots, originalMetrics, originalProgress } = args;
     const roots = new Set(liveRoots.map(key => key.slice(liveTag.length + 1)));
     const enumerate = async tag => {
@@ -87,7 +93,7 @@ async function publishSnapshot(client, fence, args) {
     const staged = await enumerate(stageTag);
     if (!staged.has('metrics')) return -1;
     const obsolete = await enumerate(liveTag);
-    const keys = [fence.key, fence.scannerKey, `${liveTag}:metrics`, `${liveTag}:snapshot_loader:progress`];
+    const keys = [fence.key, fence.scannerKey, `${liveTag}:metrics`, `${liveTag}:snapshot_loader:progress`, `${liveTag}:snapshot_loader:generation`, `${liveTag}:snapshot_loader:publication_pending`, `${liveTag}:scanner:image_publication`];
     for (const suffix of staged) {
         obsolete.delete(suffix);
         keys.push(`${stageTag}:${suffix}`, `${liveTag}:${suffix}`);
@@ -121,7 +127,22 @@ export async function fencedSnapshotCall(client, fence, cmd, args) {
     } finally {
         await client.unwatch();
     }
-} 
+}
+
+export async function fencedScannerBatch(client, key, owner, commands) {
+    await client.watch([key]);
+    try {
+        if (await client.get(key) !== owner) throw new Error('Scanner rewind ownership fence lost');
+        const batch = new Batch(true);
+        for (const [method, values] of commands) batch[method](...values);
+        const result = await client.exec(batch, true);
+        if (result === null) throw new Error('Scanner rewind ownership fence changed');
+        return result;
+    } finally {
+        await client.unwatch();
+    }
+}
+
 export const getRedisPort = () => {
     const parsedPort = Number(process.env.REDIS_PORT);
     if (Number.isInteger(parsedPort) && parsedPort > 0) return parsedPort;
@@ -147,6 +168,12 @@ async function getClient() {
     return glideClient;
 }
 
+export function describeWorkerError(payload, error) {
+    // Lua commands can include keys, snapshots and before-images; never forward their arguments or stack to logs.
+    if (payload.cmd === 'customCommand') return { message: 'Valkey customCommand failed', stack: undefined };
+    return { message: `ERROR WITH PAYLOAD: ${JSON.stringify(payload)} | ERROR: ${JSON.stringify(error)} | STACK: ${error?.stack}`, stack: error?.stack };
+}
+
 if (parentPort) {
     parentPort.on('message', async (m) => {
         const { id, sab, payload, reply } = m;
@@ -154,6 +181,11 @@ if (parentPort) {
         try {
             //logKeyRequest('handle:', payload); // What is getting passed in?
             const client = await getClient();
+            if (payload.cmd === 'scannerBatch') {
+                const result = await fencedScannerBatch(await getSnapshotClient(), ...payload.args);
+                reply.postMessage({ id, ok: true, result });
+                return;
+            }
             if (payload.cmd === 'snapshotClaim') {
                 const result = await claimSnapshot(await getSnapshotClient(), payload.args[0]);
                 reply.postMessage({ id, ok: true, result });
@@ -218,8 +250,7 @@ if (parentPort) {
             if (e?.constructor?.name === 'ClosingError' || e?.message?.includes('Connection error')) {
                 glideClient = undefined;
             }
-            const message = `ERROR WITH PAYLOAD: ${JSON.stringify(payload)} | ERROR: ${JSON.stringify(e)} | STACK: ${e?.stack}`;
-            reply.postMessage({ id, ok: false, error: { message, stack: e?.stack } });
+            reply.postMessage({ id, ok: false, error: describeWorkerError(payload, e) });
         } finally {
             reply.close();
             Atomics.store(view, 0, 1);

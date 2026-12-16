@@ -6,6 +6,8 @@
 - [Runtime Entrypoints](./runtime-entrypoints.md)
 - [@handlecontract Script Discovery](./handlecontract-script-discovery.md)
 - [Scanner Recovery Runbook](./scanner-recovery-runbook.md)
+- [Scanner Datum Availability — Migration Design](./scanner-datum-availability.md)
+- [Scanner Image Publication — Design Direction](./scanner-image-publication.md)
 - [API Plaintext Bootstrap](./api-plaintext-bootstrap.md)
 - [R2-only Snapshot Storage](./snapshot-r2-storage.md)
 - [Snapshot Admission and Ownership](./snapshot-admission.md)

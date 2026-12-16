@@ -3,6 +3,7 @@ import { HandlesRepository } from '../repositories/handlesRepository';
 import { RedisHandlesStore } from '../stores/redis';
 import { getApiScannerRecoveryKey } from '../stores/redis/keys';
 import * as helpers from '../utils/helpers';
+import { koiosMintTx, preforkBlockHash, snapshotHash } from './scannerRecoveryFixtures';
 
 jest.mock('../utils/helpers');
 process.env.WHITELISTED_API_KEYS = 'scanner-e2e-key';
@@ -184,10 +185,10 @@ describe('Scanner lambda e2e', () => {
     it('scans block updates and persists handle + metrics', async () => {
         const handleName = `scanner-${Date.now()}`;
 
-        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, json: async () => ({ height: 5000 }) } as never);
+        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, json: async () => ({ height: 5000, slot: 101, hash: 'ab'.repeat(32) }) } as never);
         mockedHelpers.fetchPaginatedResults
             .mockResolvedValueOnce([{ hash: 'ignored_future', slot: 999 }] as never)
-            .mockResolvedValueOnce([{ hash: 'next_hash', slot: 101, confirmations: 21 }] as never);
+            .mockResolvedValueOnce([] as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([buildMintedUTxO(handleName)]);
         mockedHelpers.fetchKoios.mockResolvedValue([] as never);
 
@@ -313,8 +314,9 @@ describe('Scanner lambda e2e', () => {
     // Negative control: delete the tracked UTxO in the real no-repair scanner branch;
     // the persisted UTxO/ownership assertions fail, independently of helper call shape.
     it('keeps lock healthy and skips rollback replay when hashes match', async () => {
-        repo.addUTxOsWithMintDataAndUpdateIndexes([buildTrackedUtxo()]);
-        repo.setMetrics({ currentSlot: 100, lastSlot: 100, tipBlockHash: 'provider_block' });
+        const providerBlock = 'ab'.repeat(32);
+        repo.addUTxOsWithMintDataAndUpdateIndexes([buildTrackedUtxo({ blockHash: providerBlock })]);
+        repo.setMetrics({ currentSlot: 100, lastSlot: 100, currentBlockHash: providerBlock, tipBlockHash: providerBlock });
         store.recordScannedBlock(20, 'older_scanned_block');
         const initialUtxo = repo.getUTxO('rollback_tx#0');
         const initialHandle = repo.getHandle('rollback')!;
@@ -330,13 +332,13 @@ describe('Scanner lambda e2e', () => {
             requests.push({ path: url.pathname, method: init?.method ?? 'GET', body });
             let result: unknown;
             if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
-                if (url.pathname === '/blocks/latest') result = { height: 1000, slot: 100, hash: 'provider_block' };
-                else if (url.pathname === '/blocks/provider_block/next') result = [];
-                else if (url.pathname === '/blocks/980/next') result = [{ hash: 'provider_block', slot: 100, height: 1000 }];
+                if (url.pathname === '/blocks/latest') result = { height: 1000, slot: 100, hash: providerBlock };
+                else if (url.pathname === `/blocks/${providerBlock}/next`) result = [];
+                else if (url.pathname === '/blocks/980/next') result = [{ hash: providerBlock, slot: 100, height: 1000 }];
             } else if (url.hostname.endsWith('.koios.rest')) {
-                if (url.pathname === '/api/v1/block_txs') result = [{ block_hash: 'provider_block', tx_hash: 'rollback_tx' }];
+                if (url.pathname === '/api/v1/block_txs') result = [{ block_hash: providerBlock, tx_hash: 'rollback_tx' }];
                 else if (url.pathname === '/api/v1/tx_info') result = [{
-                    tx_hash: 'rollback_tx', block_hash: 'provider_block', block_height: 1000, absolute_slot: 100,
+                    tx_hash: 'rollback_tx', block_hash: providerBlock, block_height: 1000, absolute_slot: 100,
                     inputs: [], reference_inputs: [], assets_minted: [asset], metadata: buildTrackedUtxo().metadata,
                     outputs: [{ tx_hash: 'rollback_tx', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress, cred: '' },
                         asset_list: [asset], datum_hash: null, stake_addr: null, inline_datum: null, reference_script: null }]
@@ -354,8 +356,8 @@ describe('Scanner lambda e2e', () => {
             const persistedStore = new RedisHandlesStore();
             const persistedRepo = await new HandlesRepository(persistedStore).initialize();
             expect(persistedRepo.getMetrics()).toEqual(expect.objectContaining({
-                lockLambdas: LockedLambdaReason.UNLOCKED, currentBlockHash: 'provider_block', currentSlot: 100,
-                lastSlot: 100, tipBlockHash: 'provider_block'
+                lockLambdas: LockedLambdaReason.UNLOCKED, currentBlockHash: providerBlock, currentSlot: 100,
+                lastSlot: 100, tipBlockHash: providerBlock
             }));
             expect(persistedRepo.getUTxO('rollback_tx#0')).toEqual(initialUtxo);
             expect(persistedRepo.getHandle('rollback')).toEqual(initialHandle);
@@ -365,7 +367,7 @@ describe('Scanner lambda e2e', () => {
             expect(persistedStore.listAllScannedBlocks()).toEqual([{ slot: 20, hash: 'older_scanned_block' }]);
             expect(unexpectedRequests).toEqual([]);
             expect(requests.filter((r) => r.path === '/api/v1/block_txs')).toEqual([
-                { path: '/api/v1/block_txs', method: 'POST', body: { _block_hashes: ['provider_block'] } }
+                { path: '/api/v1/block_txs', method: 'POST', body: { _block_hashes: [providerBlock] } }
             ]);
             expect(requests.filter((r) => r.path === '/api/v1/asset_utxos').map((r) => r.body)).toEqual([
                 { _asset_list: [[policy, handleHex], [policy, `000643b0${handleHex.slice(8)}`], [policy, `00001070${handleHex.slice(8)}`]], _extended: true }
@@ -376,55 +378,53 @@ describe('Scanner lambda e2e', () => {
         }
     });
 
-    it('replays divergent rollback blocks and updates handle ownership state', async () => {
+    // The periodic REST check must repair the divergent ownership as well as the Demeter
+    // recovery entrypoint. Removing the check or publishing its old cursor breaks the outref or cursor assertion.
+    it('repairs divergent ownership and rewinds the cursor from the periodic REST rollback check', async () => {
+        const previous = { hash: preforkBlockHash, slot: 99, height: 4999 };
+        const tip = { hash: 'bc'.repeat(32), slot: 140, height: 5000, previous_block: previous.hash };
+        const canonical = { ...koiosMintTx('rollback', previous.hash, previous.slot, previous.height), valid_contract: true };
+        const stale = buildTrackedUtxo({ id: 'stale_tx#0', tx_id: 'stale_tx', blockHash: snapshotHash });
         repo.rollBackToGenesis();
-        repo.addUTxOsWithMintDataAndUpdateIndexes([buildTrackedUtxo({ id: 'stale_tx#0', tx_id: 'stale_tx', blockHash: 'api_block' })]);
+        repo.addUTxOsWithMintDataAndUpdateIndexes([stale]);
+        store.recordScannedBlock(previous.slot, previous.hash);
+        store.recordScannedBlock(stale.slot, snapshotHash);
         repo.setMetrics({
-            currentSlot: 140,
-            currentBlockHash: 'api_block',
-            lastMaxRollbackCheck: Date.now(),
+            currentSlot: stale.slot, currentBlockHash: snapshotHash, lastMaxRollbackCheck: Date.now(),
             utxoSchemaVersion: Number(store.getUTxOSchemaVersion()),
-            indexSchemaVersion: Number(store.getIndexSchemaVersion()),
-            lockLambdas: LockedLambdaReason.UNLOCKED
+            indexSchemaVersion: Number(store.getIndexSchemaVersion()), lockLambdas: LockedLambdaReason.UNLOCKED
         });
 
-        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, json: async () => ({ height: 5000 }) } as never);
-        mockedHelpers.fetchPaginatedResults
-            .mockResolvedValueOnce([] as never)
-            .mockResolvedValueOnce([{ hash: 'provider_block', slot: 100 }] as never);
+        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, json: async () => tip } as never);
+        mockedHelpers.fetchPaginatedResults.mockImplementation(async (path: string) => (/^blocks\/\d+\/next$/.test(path) ? [previous, tip] : []) as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
-            if (path === 'block_txs') return [{ tx_hash: 'replay_tx' }] as never;
-            if (path === 'asset_utxos') return [{ tx_hash: 'replay_tx' }] as never;
-            if (path === 'tx_info') return [{ source: 'tx_info' }] as never;
-            return [] as never;
+            if (path === 'tip') return [{ hash: tip.hash, abs_slot: tip.slot, block_no: tip.height }];
+            if (path === 'asset_utxos') return [{ tx_hash: canonical.tx_hash, tx_index: 0, block_height: previous.height, address: knownAddress,
+                value: '1000000', is_spent: false, asset_list: canonical.outputs[0].asset_list }];
+            if (path === 'tx_info') return [canonical];
+            throw new Error(`unexpected fixture path: ${path}`);
         });
-        mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation((txs: any[]) => {
-            if (txs?.[0]?.source === 'tx_info') {
-                return [buildTrackedUtxo({ id: 'replay_tx#0', tx_id: 'replay_tx', slot: 101, blockHash: 'provider_block' })] as never;
-            }
-            return [] as never;
-        });
+        mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
 
         await lambdaHandler({} as AWSLambda.ALBEvent, {} as AWSLambda.Context);
 
-        expect(repo.getUTxO('stale_tx#0')).toBeUndefined();
-        expect(repo.getUTxO('replay_tx#0')).toEqual(expect.objectContaining({ tx_id: 'replay_tx' }));
-        expect(repo.getHandle('rollback')?.utxo).toBe('replay_tx#0');
-        expect(repo.getMetrics().lockLambdas).toBe(LockedLambdaReason.UNLOCKED);
+        const id = `${canonical.tx_hash}#0`;
+        expect(repo.getUTxO(stale.id)).toBeUndefined();
+        expect(repo.getUTxO(id)).toMatchObject({ tx_id: canonical.tx_hash, blockHash: previous.hash });
+        expect(repo.getHandle('rollback')).toMatchObject({ utxo: id, amount: 1 });
+        expect(repo.getMetrics()).toMatchObject({ currentSlot: previous.slot, currentBlockHash: previous.hash, lockLambdas: LockedLambdaReason.UNLOCKED });
     });
 
-    it('clears lock and falls back to Koios tip when Blockfrost latest fails', async () => {
+    it('clears lock and keeps an unknown tip without asking hosted Koios when the Preview REST tip fails', async () => {
         mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: false } as never);
         mockedHelpers.fetchPaginatedResults.mockResolvedValue([] as never);
-        mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
-            if (path === 'tip') return [{ hash: 'koios_tip_hash', abs_slot: 140, block_height: 5000 }] as never;
-            return [] as never;
-        });
+        mockedHelpers.fetchKoios.mockResolvedValue([{ hash: 'koios_tip_hash', abs_slot: 140, block_height: 5000 }] as never);
 
         await expect(lambdaHandler({} as AWSLambda.ALBEvent, {} as AWSLambda.Context)).resolves.toEqual({ isBase64Encoded: false, statusCode: 200, body: '' });
 
         expect(repo.getMetrics().lockLambdas).toBe(LockedLambdaReason.UNLOCKED);
-        expect(repo.getMetrics().tipBlockHash).toBe('koios_tip_hash');
+        expect(mockedHelpers.fetchKoios).not.toHaveBeenCalled();
+        expect(repo.getMetrics().tipBlockHash || '').toBe('');
     });
 
     // A block's handle state is its NET effect. Chained txs land in one block (migrate-then-burn, prep +

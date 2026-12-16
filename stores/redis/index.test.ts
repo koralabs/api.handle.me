@@ -3,6 +3,7 @@ import { deflateSync } from 'zlib';
 import { createHash } from 'crypto';
 import { handleEraBoundaries, ORDERED_SLOTS } from '../../config/constants';
 import { RedisHandlesStore } from './index';
+import { HandlesRepository } from '../../repositories/handlesRepository';
 import { getApiCacheKey, getApiCacheTag, getApiMetricsKey, getApiNamespaceScanPattern } from './keys';
 import { Worker } from 'worker_threads';
 
@@ -42,6 +43,30 @@ describe('RedisHandlesStore critical path tests', () => {
         (RedisHandlesStore as any)._worker = undefined;
         (RedisHandlesStore as any)._pipeline = undefined;
         jest.restoreAllMocks();
+    });
+
+    it('routes store operations and deferred pipeline commands through the dispatch boundary', () => {
+        // Invariant: an alternate command transport sees ordinary and batched store operations in order.
+        // Negative control: bypassing dispatch for a batch loses the staged writes and this read fails.
+        class MemoryStore extends RedisHandlesStore {
+            private values = new Map<string, string>();
+            protected dispatch(command: string, ...args: any[]): any {
+                if (command === 'batch') return args[0].map(([op, values]: [string, any[]]) => this.dispatch(op, ...values));
+                if (command === 'set') return this.values.set(args[0], args[1]);
+                if (command === 'get') return this.values.get(args[0]);
+                throw new Error(`Unexpected command ${command}`);
+            }
+        }
+        const store = new MemoryStore();
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'missing')).toBeUndefined();
+        store.setValueOnIndex(IndexNames.HANDLE, 'alice', 'old');
+        store.pipeline(() => {
+            store.setValueOnIndex(IndexNames.HANDLE, 'alice', 'new');
+            store.setValueOnIndex(IndexNames.HANDLE, 'bob', 'other');
+        });
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'alice')).toBe('new');
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'bob')).toBe('other');
+        expect(() => store.redisClientCall('unexpected')).toThrow('Unexpected command unexpected');
     });
 
     it('getAllHandleRegistryLabels maps glide HashDataType (field/value Buffer array) to a decoded Record', () => {
@@ -306,6 +331,60 @@ describe('RedisHandlesStore critical path tests', () => {
         expect(updateHandleIndexes.mock.calls[0][0]).toEqual(expect.objectContaining({ id: 'utxo#1' }));
     });
 
+    it('replays snapshot datum fields through the real repository and store serializer', async () => {
+        // Invariant: snapshot import retains present datum strings byte-for-byte and does not invent missing fields.
+        // Failure caught: omitting a datum during repository/storage replay or parsing digit-only CBOR as a number.
+        class MemoryStore extends RedisHandlesStore {
+            readonly hashes = new Map<string, Record<string, string>>();
+            protected dispatch(cmd: string, ...args: any[]): any {
+                if (cmd === 'batch') return args[0].map(([op, values]: [string, any[]]) => this.dispatch(op, ...values));
+                if (cmd === 'hgetall') return Object.entries(this.hashes.get(args[0]) ?? {}).map(([field, value]) => ({ field, value }));
+                if (cmd === 'hset') { this.hashes.set(args[0], { ...this.hashes.get(args[0]), ...args[1] }); return 1; }
+                if (cmd === 'get') return null;
+                if (cmd === 'scan') return ['0', []];
+                if (cmd === 'snapshotClaim') return true;
+                if (cmd === 'snapshotPublish') {
+                    const { stageTag, liveTag } = args[0];
+                    for (const [key, value] of [...this.hashes]) {
+                        if (key.startsWith(`${stageTag}:`)) this.hashes.set(`${liveTag}${key.slice(stageTag.length)}`, { ...value });
+                    }
+                    return 1;
+                }
+                if (['zadd', 'sadd', 'del', 'snapshotDropStage', 'snapshotRelease'].includes(cmd)) return 1;
+                throw new Error(`Unexpected fake Redis command ${cmd}`);
+            }
+        }
+        const store = new MemoryStore();
+        jest.spyOn(store, 'getUTxOSchemaVersion').mockReturnValue(1);
+        const repo = new HandlesRepository(store);
+        const base = { tx_id: 'ef'.repeat(32), index: 0, slot: 11, address: 'addr_test1xyz', lovelace: 1,
+            handles: [], mint: [], metadata: {}, blockHash: 'ab'.repeat(32), blockNum: 1 };
+        const utxos = [
+            { ...base, id: 'missing#0' },
+            { ...base, id: 'empty#0', datum: '' },
+            { ...base, id: 'digits#0', datum: '49626967706170610000' },
+            { ...base, id: 'inline#0', datum: 'd87980' }
+        ];
+        const snapshot = { slot: 11, hash: snapshotHash, utxoSchemaVersion: 1, utxos, mintingData: {}, verification };
+        const compressed = deflateSync(Buffer.from(JSON.stringify(snapshot)));
+        global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => compressed }) as any;
+        await store.tryPopulateFromS3UTxOs({
+            [UTxOFunctionName.ADD_UTXO]: repo.addUTxO.bind(repo),
+            [UTxOFunctionName.UPDATE_HANDLE_INDEXES]: repo.updateHandleIndexes.bind(repo)
+        } as any);
+        const read = (id: string) => store.getHashFromIndex(IndexNames.UTXO, id) as any;
+        expect(read('missing#0')).not.toHaveProperty('datum');
+        expect(read('empty#0').datum).toBe('');
+        expect(read('digits#0').datum).toBe('49626967706170610000');
+        expect(read('inline#0').datum).toBe('d87980');
+        // Negative control: omitting the inline datum from stored state violates the same readback assertion.
+        const inlineKey = getApiCacheKey(`${IndexNames.UTXO}:inline#0`);
+        const inline = store.hashes.get(inlineKey);
+        expect(inline).toBeDefined();
+        delete inline!.datum;
+        expect(() => expect(read('inline#0').datum).toBe('d87980')).toThrow();
+    });
+
     it('populates from S3 snapshot and replays UTxOs through callbacks', async () => {
         const store = new RedisHandlesStore();
         const setMetricsSpy = jest.spyOn(store, 'setMetrics').mockImplementation(jest.fn());
@@ -444,7 +523,7 @@ describe('RedisHandlesStore critical path tests', () => {
         expectReadOnlySnapshotAttempt(redisSpy);
         expect(setMetricsSpy).not.toHaveBeenCalled();
         metrics = {};
-        await expect(store.tryPopulateFromS3UTxOs({} as any)).rejects.toThrow('original cache preserved');
+        await expect(store.tryPopulateFromS3UTxOs({} as any)).rejects.toThrow('original image or ownership changed, or a publication ticket is pending');
         expect(setMetricsSpy).not.toHaveBeenCalled();
         admitted = true;
         jest.spyOn(store, 'getMetrics').mockReturnValue({ handleCount: 0 } as any);
@@ -1208,6 +1287,19 @@ describe('RedisHandlesStore critical path tests', () => {
         };
         expect(() => store.redisClientCall('get', 'key')).toThrow('worker-failed');
         expect(loggerSpy).toHaveBeenCalledWith(expect.objectContaining({ event: 'redisClientCall.errorFromPostMessage' }));
+    });
+
+    it('reports unexpected custom command errors without exposing a worker payload', () => {
+        // Invariant: unexpected Lua transport failures still emit ERROR while staged data never reaches logs or callers.
+        // Removing redaction exposes the unique secret carried by a legacy or malformed worker error.
+        const store = new RedisHandlesStore();
+        const log = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
+        jest.spyOn(Atomics, 'wait').mockReturnValue('ok' as never);
+        const secret = 'private-undo-image';
+        (RedisHandlesStore as any)._worker = { postMessage: ({ id, reply }: any) => reply.postMessage({ id, ok: false, error: { message: `failed EVAL ${secret}` } }) };
+        expect(() => store.redisClientCall('customCommand', ['EVAL', secret])).toThrow('Valkey customCommand failed');
+        expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: 'redisClientCall.errorFromPostMessage', message: 'Valkey customCommand failed' }));
+        expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
     });
 
     it('queues calls during pipeline mode and returns successful worker results', () => {

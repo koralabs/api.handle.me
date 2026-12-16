@@ -1,6 +1,9 @@
-import { AssetNameLabel, asyncForEach, buildHolderInfo, HANDLE_POLICIES, IndexNames, LockedLambdaReason, LogCategory, Logger, MintingData, Network, NETWORK, StoredHandle, UTxOFunctionName, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
+import { AssetNameLabel, asyncForEach, bech32FromHex, buildHolderInfo, HANDLE_POLICIES, IndexNames, LockedLambdaReason, LogCategory, Logger, MintingData, Network, NETWORK, StoredHandle, UTxOFunctionName, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import { WHITELISTED_API_KEYS } from '../config';
 import { reportCoveragePause } from './scannerPause';
+import { assertBlockDependenciesOrdered, assertObservedInputReferences, hasDuplicateSuccessfulInputs, hasMismatchedPreviewHandleDatum, hasUnresolvedPreviewHandleDatum, orderCompleteBlockTransactions, readBurnHandles } from './scannerBlockState';
+import { BlockProjection } from '../stores/redis/blockProjection';
+import { assertPreviewCanonicalWindow, readPreviewRewind } from './previewRewind';
 import { scannerBudgetMs, SCANNER_MAX_WORK_MS } from './scannerBudget';
 import { BlockfrostBlock, KoiosAssetUTxO, KoiosDatumInfo, KoiosTxInfo } from '../interfaces/provider.interface';
 import { HandlesRepository } from '../repositories/handlesRepository';
@@ -8,10 +11,12 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { registerSnapshotScannerOwner, unregisterSnapshotScannerOwner } from '../utils/snapshotOwnership';
 import { isRegistryLabel } from '../utils/assetLabelRegistry';
 import { getHandlesStore } from '../stores/redis';
-import { getApiMptRebuildPendingKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
-import { DemeterDeadlineError, DemeterRollbackError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
-import { blockfrostApiCall, buildUTxOsFromKoiosTxs, defaultKoiosSettings, fetchBlockfrostDatumCbor, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo, fetchKoios, fetchPaginatedResults } from '../utils/helpers';
+import { acknowledgeBlockPublication, fenceBlockPublicationFinalization, readPendingBlockPublication } from '../stores/redis/blockProjection';
+import { getApiMptRebuildPendingKey, getApiMptRootHashKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
+import { DemeterDeadlineError, DemeterRollbackError, DemeterSourceProofError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
+import { blockfrostApiCall, buildUTxOsFromKoiosTxs, canonicalJsonStringify, defaultKoiosSettings, fetchBlockfrostDatumCbor, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo, fetchKoios, fetchPaginatedResults } from '../utils/helpers';
 import { isRequestDeadlineError, RequestDeadlineError } from '../utils/requestDeadline';
+import { ProviderSourceProofError } from '../utils/providerSourceProofError';
 import { buildAndStoreMptRootHash, getChainMintingDataRootHash } from '../utils/snapshotVerification';
 
 type ScannerStore = ReturnType<typeof getHandlesStore>;
@@ -131,6 +136,17 @@ const acquireScannerLease = (owner: string): boolean => {
 const LEASE_RENEW_SCRIPT = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
 const LEASE_RELEASE_SCRIPT = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
 
+class UnresolvedBlockPublicationError extends Error {
+    constructor(reason: string) { super(`Scanner finalization held: ${reason}`); }
+}
+
+const reconcilePendingPublication = (owner: string): boolean => {
+    const pending = readPendingBlockPublication(store);
+    if (!pending || acknowledgeBlockPublication(store, pending, owner) === 'published') return true;
+    Logger.log({ message: `Scanner publication ${pending.id} remains unresolved; holding the cursor.`, category: LogCategory.WARN, event: 'scannerLambda.publicationUnresolved' });
+    return false;
+};
+
 const renewScannerLease = (owner: string): boolean => {
     const result = store.redisClientCall('customCommand', [
         'EVAL', LEASE_RENEW_SCRIPT, '1', SCANNER_LEASE_KEY, owner, `${SCANNER_LEASE_TTL_MS}`
@@ -181,6 +197,21 @@ const isMptRebuildPending = (): boolean => {
 const clearMptRebuildPending = (): void => {
     store.redisClientCall('del', [MPT_REBUILD_PENDING_KEY]);
 };
+
+const previewLease = (owner?: string) => NETWORK.toLowerCase() === 'preview' ? owner : undefined;
+const ownsScannerState = (owner?: string) => !previewLease(owner) || store.redisClientCall('get', SCANNER_LEASE_KEY) === owner;
+const publishScannerState = (owner: string | undefined, write: () => void) => {
+    const lease = previewLease(owner);
+    if (lease) store.pipeline(write, lease);
+    else write();
+};
+
+const rebuildPendingMpt = (owner?: string, clearPending = true) => buildAndStoreMptRootHash(store, hash => {
+    publishScannerState(owner, () => {
+        store.setMptRootHash(hash);
+        if (clearPending) clearMptRebuildPending();
+    });
+});
 
 const getUTxOIndexHandlers = () => ({
     [UTxOFunctionName.ADD_UTXO]: handlesRepo.addUTxO.bind(handlesRepo),
@@ -454,10 +485,23 @@ const extractDatumHashes = (txInfo: KoiosTxInfo[]): string[] => [...new Set(
     )
 )];
 
+const recordDatumRow = (row: KoiosDatumInfo, byHash: Map<string, string>, observed: Map<string, string>) => {
+    if (!row?.datum_hash || !row?.bytes) return;
+    const hashKey = /^[a-f0-9]{64}$/i.test(row.datum_hash) ? row.datum_hash.toLowerCase() : row.datum_hash;
+    const byteKey = /^(?:[a-f0-9]{2})+$/i.test(row.bytes) ? row.bytes.toLowerCase() : row.bytes;
+    const previous = observed.get(hashKey);
+    if (previous !== undefined && previous !== byteKey) {
+        throw new ProviderSourceProofError('Provider returned conflicting datum bytes for the same hash');
+    }
+    observed.set(hashKey, byteKey);
+    byHash.set(row.datum_hash, row.bytes);
+};
+
 const getBatchedDatumInfo = async (txInfo: KoiosTxInfo[]) => {
     const datumHashes = extractDatumHashes(txInfo);
 
     const datumInfoByHash = new Map<string, string>();
+    const observedBytesByHash = new Map<string, string>();
     if (!datumHashes.length) return datumInfoByHash;
 
     const batchedDatumHashes = getKoiosBatches(datumHashes, '_datum_hashes', {
@@ -477,13 +521,9 @@ const getBatchedDatumInfo = async (txInfo: KoiosTxInfo[]) => {
     await asyncForEach(batchedDatumHashes, async (hashBatch) => {
         try {
             const datumInfo = await fetchDatumInfoBatchWithRetry(hashBatch, 0, admission);
-            datumInfo.forEach((datum) => {
-                if (datum?.datum_hash && datum?.bytes) {
-                    datumInfoByHash.set(datum.datum_hash, datum.bytes);
-                }
-            });
+            datumInfo.forEach(datum => recordDatumRow(datum, datumInfoByHash, observedBytesByHash));
         } catch (error) {
-            captured ??= { error };
+            if (!captured || error instanceof ProviderSourceProofError) captured = { error };
         }
     });
     if (captured) throw captured.error;
@@ -613,7 +653,7 @@ const getBatchedDatumInfoWithFallback = async (txInfo: KoiosTxInfo[]): Promise<M
     try {
         return await getBatchedDatumInfo(txInfo);
     } catch (error: any) {
-        if (isRequestDeadlineError(error)) throw error;
+        if (isRequestDeadlineError(error) || error instanceof ProviderSourceProofError) throw error;
         checkDeadline('datum_info_fallback');
         Logger.log({
             message: `Koios datum_info failed, falling back to Blockfrost: ${error?.message ?? error}`,
@@ -666,6 +706,10 @@ const getLatestChainTip = async () => {
         };
     }
 
+    // Preview's provider is the app-owned Demeter REST port; a failed or empty tip read there is "tip
+    // unknown", never a reason to ask hosted Koios.
+    if (NETWORK.toLowerCase() === 'preview') return null;
+
     try {
         const koiosTipResponse = await fetchKoios('tip', 'GET', undefined, koiosAdmission());
         const latestTip = Array.isArray(koiosTipResponse) ? koiosTipResponse[0] : koiosTipResponse;
@@ -689,7 +733,115 @@ const getLatestChainTip = async () => {
 // benefit. 20 blocks matches the practical limit and keeps the periodic check sub-second.
 const DEFAULT_ROLLBACK_OFFSET = 20;
 
-const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_OFFSET, suppressNotify = false }: { currentSlot: number; rollbackOffset?: number; suppressNotify?: boolean }) => {
+// A restored output is published with its datum or not at all. Koios `datum_info` answers only for datums it knows, so
+// an unresolved hash is indistinguishable from an unrevealed one: refuse rather than publish an output without it.
+const readCompleteDatums = async (txs: KoiosTxInfo[]): Promise<Map<string, string>> => {
+    const hashes = extractDatumHashes(txs);
+    const byHash = new Map<string, string>();
+    const observed = new Map<string, string>();
+    if (!hashes.length) return byHash;
+    const admission = koiosAdmission(KOIOS_DATUM_INFO_MIN_INTERVAL_MS);
+    for (const batch of getKoiosBatches(hashes, '_datum_hashes', { maxBodyLength: KOIOS_DATUM_INFO_SOFT_BODY_LIMIT })) {
+        const rows: KoiosDatumInfo[] = await fetchKoios('datum_info', 'POST', getDatumInfoBody(batch), admission, { exactRows: true });
+        for (const row of rows) recordDatumRow(row, byHash, observed);
+    }
+    const missing = hashes.filter(hash => !byHash.has(hash));
+    if (missing.length) throw new Error(`Unproved Preview rewind: datum ${missing[0]} did not resolve (${missing.length} of ${hashes.length})`);
+    return byHash;
+};
+
+async function applyPreviewRewind({ orphanedUtxos, orphanedHandles, burnedHandles = new Set<string>(), staleBurns = [], head, tip, blocks, leaseOwner }: {
+    orphanedUtxos: UTxOWithTxInfo[]; orphanedHandles: Set<string>; burnedHandles?: Set<string>; staleBurns?: string[]; head: BlockfrostBlock;
+    tip: { hash: string; slot: number; height: number }; blocks: BlockfrostBlock[]; leaseOwner: string;
+}) {
+    const names = [...new Set([...orphanedHandles, ...burnedHandles])];
+    const stored = (store.pipeline(() => names.forEach(name => handlesRepo.getHandle(name))) as (StoredHandle | null)[]).filter((h): h is StoredHandle => !!h);
+    // A Handle burned only in the rolled-back range has no local projection. Ask for it by name; the counted
+    // read decides whether it is alive on the canonical chain, so absence here never restores anything by itself.
+    const askNames = names.map(name => stored.find(h => h.name === name) ?? ({ name } as StoredHandle));
+    const { outputs, hasOwner } = await readPreviewRewind(askNames, head, tip, blocks, koiosAdmission(KOIOS_ASSET_UTXOS_MIN_INTERVAL_MS), async ids => {
+        const admission = koiosAdmission(KOIOS_TX_INFO_MIN_INTERVAL_MS);
+        const txs: KoiosTxInfo[] = [];
+        for (const batch of getKoiosBatches(ids, '_tx_hashes', { maxBodyLength: KOIOS_TX_INFO_SOFT_BODY_LIMIT, maxItemsPerBatch: KOIOS_TX_INFO_MAX_HASHES_PER_BATCH, payload: scannerKoiosTxInfoSettings })) {
+            txs.push(...await fetchKoios('tx_info', 'POST', getTxInfoBody(batch), admission, { exactRows: true }));
+        }
+        return txs;
+    }, async txs => {
+        const datums = await readCompleteDatums(txs);
+        if (hasMismatchedPreviewHandleDatum(NETWORK, txs, datums)) throw new Error('Unproved Preview rewind: datum bytes do not match their hash');
+        return buildUTxOsFromKoiosTxs(txs, datums);
+    });
+    const canonicalOutputs = outputs.map(({ affected }) => affected);
+    const orphanIds = new Set(orphanedUtxos.map(u => u.id));
+    const orphanTxs = new Set(orphanedUtxos.map(u => `${u.tx_id}`));
+
+    const canonicalMintData = handlesRepo.buildMintDataFromUTxOs(canonicalOutputs);
+    const mintingData = new Map(canonicalMintData);
+    const oldMint = store.pipeline(() => names.forEach(name => handlesRepo.getHandleMintingData(name))) as Set<string>[];
+    const removedMint: [string, string][] = [];
+    const oldHandles = new Map(stored.map(h => [h.name, h]));
+    names.forEach((name, index) => {
+        const prior = [...oldMint[index] ?? []].map(raw => ({ raw, mint: JSON.parse(raw) as MintingData }));
+        const handle = oldHandles.get(name);
+        if (!hasOwner.has(name) && handle && (!orphanIds.has(handle.utxo ?? '') || handle.created_slot_number <= head.slot ||
+            !prior.some(({ mint }) => orphanTxs.has(mint.txHash)) || prior.some(({ mint }) => !orphanTxs.has(mint.txHash)))) {
+            throw new Error(`Unproved Preview rewind: ${name} is not an orphan-only mint`);
+        }
+        const retained = prior.flatMap(({ raw, mint }) => {
+            if (orphanTxs.has(mint.txHash)) {
+                removedMint.push([name, raw]);
+                return [];
+            }
+            if (mint.created_slot > head.slot) throw new Error(`Unproved Preview rewind: ${name} has mint history beyond the predecessor`);
+            return [mint];
+        });
+        mintingData.set(name, [...retained, ...canonicalMintData.get(name) ?? []]);
+    });
+    if ([...hasOwner.keys()].some(name => !mintingData.get(name)?.length)) throw new Error('Unproved Preview rewind: missing canonical mint history');
+
+    const holderKeys = new Set(stored.map(h => h.holder));
+    holderKeys.add(buildHolderInfo('').address);
+    for (const utxo of canonicalOutputs) {
+        holderKeys.add(buildHolderInfo(utxo.address).address);
+        for (const [, assets] of utxo.handles) for (const asset of assets) {
+            const { name, assetLabel } = getHandleNameFromAssetName(asset);
+            if (assetLabel !== AssetNameLabel.LBL_000) continue;
+            const handle = oldHandles.get(name);
+            if (!handle) throw new Error(`Unproved Preview rewind: virtual Handle ${name} has no local projection to rebuild`);
+            const { projectAttributes } = handlesRepo.buildPersonalizationData(structuredClone(handle), utxo.datum ?? '');
+            const raw = projectAttributes?.resolved_addresses?.ada;
+            if (!raw) throw new Error('Unproved Preview rewind: missing virtual Handle destination');
+            holderKeys.add(buildHolderInfo(bech32FromHex(raw.replace('0x', ''), true)).address);
+        }
+    }
+    const addresses = [...holderKeys];
+    const sets = store.pipeline(() => addresses.forEach(holder => store.getValuesFromIndexedSet(IndexNames.HOLDER, holder))) as Set<string>[];
+    const holders = new Map(addresses.map((address, index) => [address, sets[index] ?? new Set<string>()]));
+    const reset = new Map<string, StoredHandle>();
+    const canonicalHashes = new Set(blocks.map(b => b.hash));
+    const orphanedHashes = [...store.getScannedBlockHashesInRange(blocks[0].slot, head.slot)].filter(hash => !canonicalHashes.has(hash));
+
+    checkDeadline('preview_rewind_publish');
+    // Valkey watches the lease until EXEC. Neither the old projection nor the cursor may
+    // change if the evidence becomes unusable or another scanner takes over during planning.
+    store.pipeline(() => {
+        for (const handle of stored) handlesRepo.removeHandleProjection(handle, holders);
+        for (const [name, mint] of removedMint) store.removeValueFromIndexedSet(IndexNames.MINT, name, mint);
+        for (const id of orphanIds) handlesRepo.removeUTxO(id);
+        for (const [name, mints] of canonicalMintData) for (const mint of mints) store.addValueToIndexedSet(IndexNames.MINT, name, canonicalJsonStringify(mint));
+        for (const { full, affected } of outputs) {
+            handlesRepo.addUTxO(full);
+            handlesRepo.updateHandleIndexes(affected, mintingData, reset, holders, { suppressDoubleMintDetection: true });
+        }
+        store.rewindScannedBlocks(head.slot, orphanedHashes);
+        store.removeHandleBurns(staleBurns);
+        store.redisClientCall('del', [getApiMptRootHashKey()]);
+        setMptRebuildPending();
+        handlesRepo.setMetrics({ currentBlockHash: head.hash, currentSlot: head.slot, tipBlockHash: tip.hash, lastSlot: tip.slot });
+    }, leaseOwner);
+}
+
+const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_OFFSET, suppressNotify = false, leaseOwner }: { currentSlot: number; rollbackOffset?: number; suppressNotify?: boolean; leaseOwner?: string }) => {
     const rbStartedAt = Date.now();
     const rbBreadcrumb = (step: string, extra = '') => Logger.log({
         message: `[rollback:breadcrumb] ${step} at +${Date.now() - rbStartedAt}ms${extra ? ` | ${extra}` : ''}`,
@@ -721,6 +873,7 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     rbBreadcrumb('fetchBlockMetadata_done', `blocks=${blockList.length}`);
     const [firstBlock] = blockList;
     if (!firstBlock) return;
+    if (NETWORK.toLowerCase() === 'preview' && leaseOwner) assertPreviewCanonicalWindow(blockList, latestBlock);
 
     const providerBlocks = blockList.filter((b) => b.slot <= currentSlot).sort((a, b) => a.slot - b.slot);
     if (!providerBlocks.length) return;
@@ -741,9 +894,16 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     }) as UTxOWithTxInfo[]).filter(Boolean);
 
     const orphanedUtxos = utxos.filter((u) => u.blockHash && !canonicalBlockHashes.has(u.blockHash));
-    rbBreadcrumb('orphan_check_done', `storedUtxos=${utxos.length} orphaned=${orphanedUtxos.length}`);
+    // Preview only: Handles a rolled-back block burned. They have no stored UTxO, so only the journal can name them.
+    const journaledBurns = NETWORK.toLowerCase() === 'preview' && leaseOwner ? store.listHandleBurns(firstBlock.slot, currentSlot) : [];
+    const forkBurns = journaledBurns.filter((burn) => !canonicalBlockHashes.has(burn.hash));
+    rbBreadcrumb('orphan_check_done', `storedUtxos=${utxos.length} orphaned=${orphanedUtxos.length} forkBurns=${forkBurns.length}`);
 
-    if (!utxos.length) {
+    if (!utxos.length && !forkBurns.length) {
+        const anchor = `${handlesRepo.getMetrics().currentBlockHash ?? ''}`;
+        if (NETWORK.toLowerCase() === 'preview' && leaseOwner && anchor && !canonicalBlockHashes.has(anchor)) {
+            throw new Error('Unproved Preview rewind: orphaned cursor with no retained repair evidence');
+        }
         // No stored UTxOs in the window — nothing to verify. Update head and return.
         const recoveredHead = providerBlocks[providerBlocks.length - 1];
         handlesRepo.setMetrics({
@@ -770,6 +930,20 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
                 orphanedHandles.add(getHandleNameFromAssetName(assetName).name);
             });
         }
+    }
+
+    if (NETWORK.toLowerCase() === 'preview' && leaseOwner && (orphanedUtxos.length || forkBurns.length)) {
+        const indexed = store.getScannedBlockHashesInRange(firstBlock.slot, currentSlot);
+        const earliestOrphan = Math.min(orphanedUtxos.reduce((slot, utxo) => Math.min(slot, utxo.slot), currentSlot), ...forkBurns.map((burn) => burn.slot));
+        const head = providerBlocks.findLast(block => block.slot < earliestOrphan && indexed.has(block.hash));
+        if (!head) throw new Error('Unproved Preview rewind: no indexed canonical predecessor');
+        if (providerBlocks.some(block => block.slot > head.slot && indexed.has(block.hash)) || utxos.some(utxo => utxo.slot > head.slot && canonicalBlockHashes.has(utxo.blockHash))) {
+            throw new Error('Unproved Preview rewind: canonical data has already been applied beyond the predecessor');
+        }
+        const burnedHandles = new Set(forkBurns.map((burn) => burn.name));
+        const staleBurns = journaledBurns.filter((burn) => burn.slot > head.slot || !canonicalBlockHashes.has(burn.hash)).map((burn) => burn.raw);
+        await applyPreviewRewind({ orphanedUtxos, orphanedHandles, burnedHandles, staleBurns, head, tip: latestBlock, blocks: blockList, leaseOwner });
+        return;
     }
 
     // "Blocks we have" is the authoritative scanned-blocks ledger — a record of every block the
@@ -818,6 +992,9 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     const candidateHandles = new Set<string>([...orphanedHandles, ...missedBlockHandles]);
 
     if (!candidateHandles.size) {
+        if (NETWORK.toLowerCase() === 'preview' && leaseOwner && anchorOrphaned) {
+            throw new Error('Unproved Preview rewind: orphaned cursor with no retained repair evidence');
+        }
         // No orphans, no missed-block activity — stored state matches canonical chain.
         const recoveredHead = providerBlocks[providerBlocks.length - 1];
         handlesRepo.setMetrics({
@@ -1017,13 +1194,14 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     });
 };
 
-const checkRollback = async () => {
+const checkRollback = async ({ leaseOwner }: { leaseOwner?: string } = {}) => {
     const { currentSlot = 0 } = handlesRepo.getMetrics();
     try {
-        handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.ROLLBACK, lockLambdasTimestamp: Date.now() });
+        publishScannerState(leaseOwner, () => handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.ROLLBACK, lockLambdasTimestamp: Date.now() }));
         // Block metadata fetch covers the full 2160-block window (cheap — hashes only).
         // Only orphaned Handle UTxOs trigger expensive provider calls (targeted).
-        await processRollback({ currentSlot });
+        await processRollback({ currentSlot, leaseOwner });
+        if (previewLease(leaseOwner) && isMptRebuildPending()) await rebuildPendingMpt(leaseOwner);
     } catch (error: any) {
         if (isRequestDeadlineError(error)) {
             Logger.log({
@@ -1043,7 +1221,7 @@ const checkRollback = async () => {
         }
         throw error;
     } finally {
-        handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        if (ownsScannerState(leaseOwner)) publishScannerState(leaseOwner, () => handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED }));
     }
 };
 
@@ -1087,10 +1265,12 @@ const SNAPSHOT_REIMPORT_MIN_MEMORY_MB = 8192;
 // auto-detect and the GHA manual trigger that both flow into runSideload.
 const deferHeavyImports = () => process.env.KORA_SCANNER_DEFER_IMPORTS?.toLowerCase() === 'true';
 
-const ensureUTxOsReady = async () => {
+// `force` is an operator-requested sideload reimport: replace a healthy base from the verified snapshot
+// (e.g. recovery from a cursor no provider retains). Without it a healthy cursor is left alone.
+const ensureUTxOsReady = async (force = false) => {
     const { currentBlockHash, currentSlot, utxoSchemaVersion = 0 } = handlesRepo.getMetrics();
     const currentUTxOSchemaVersion = Number(store.getUTxOSchemaVersion());
-    if (currentUTxOSchemaVersion <= Number(utxoSchemaVersion) && currentBlockHash && currentSlot) return;
+    if (!force && currentUTxOSchemaVersion <= Number(utxoSchemaVersion) && currentBlockHash && currentSlot) return;
 
     // AWS Lambda exposes its memory limit (MB) at runtime via this env var.
     // Missing/non-numeric → not running in Lambda (local dev, tests) → skip.
@@ -1111,7 +1291,7 @@ const ensureUTxOsReady = async () => {
         event: 'scannerLambda.repopulateUTxOs'
     });
     try {
-        await handlesRepo.getStartingPoint(getUTxOIndexHandlers());
+        await handlesRepo.getStartingPoint(getUTxOIndexHandlers(), force);
     } finally {
         handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED });
     }
@@ -1141,12 +1321,14 @@ const clearStaleLockIfNeeded = (metrics: ReturnType<HandlesRepository['getMetric
     return true;
 };
 
-const processScannerBlock = (
+const applyScannerBlockEffects = (
     block: { id: string; slot: number },
     blockTxList: KoiosTxInfo[],
-    tip: { hash: string; slot: number },
-    datumInfoByHash = new Map<string, string>()
+    store: ScannerStore,
+    handlesRepo: HandlesRepository,
+    datumInfoByHash: Map<string, string>
 ) => {
+    assertBlockDependenciesOrdered(blockTxList);
     const builtUTxOs = buildUTxOsFromKoiosTxs(blockTxList, datumInfoByHash);
     const handleNames = builtUTxOs.flatMap((u) => u.handles?.flatMap((h) => h[1].map((assetName) => getHandleNameFromAssetName(assetName).name)) ?? []) ?? [];
     Logger.local(`Processing block ${block.id} at slot ${block.slot} with ${builtUTxOs.length} UTxOs containing ${handleNames.join(', ')} handles from ${blockTxList.length} transactions`);
@@ -1166,12 +1348,15 @@ const processScannerBlock = (
             }
         });
 
-    const burnHandles = (store.pipeline(() => {
-        mainBurnNames.forEach((name) => handlesRepo.getHandle(name));
-    }) as (StoredHandle | undefined)[]).filter((burned): burned is StoredHandle => !!burned);
+    const burnHandles = readBurnHandles(store, mainBurnNames);
 
     store.pipeline(() => {
-        burnHandles.forEach((burned) => handlesRepo.removeHandle(burned));
+        burnHandles.forEach((burned) => {
+            // A full removal leaves no UTxO or Handle behind. Journal it so a later Preview rewind of this block
+            // can find the Handle and prove from the canonical chain whether it still exists.
+            if (NETWORK.toLowerCase() === 'preview' && burned.amount <= 1) store.recordHandleBurn(block.slot, block.id, burned.name);
+            handlesRepo.removeHandle(burned);
+        });
     });
 
     if (labelBurns.size) {
@@ -1192,7 +1377,85 @@ const processScannerBlock = (
     const mintingData = handlesRepo.addMintDataFromUTxOs(builtUTxOs);
     handlesRepo.addUTxOsWithMintDataAndUpdateIndexes(builtUTxOs.filter((utxo) => !spentInBlock.has(utxo.id)), mintingData);
     if (spentUtxoIds.length) handlesRepo.removeUTxOs(spentUtxoIds);
+};
 
+// This staging-only entry point is deliberately not connected to the live scan path:
+// source admission and the publication lifecycle must both be established first.
+const stageOrderedScannerBlockEffects = (
+    block: { id: string; slot: number },
+    blockTxList: KoiosTxInfo[],
+    projection: BlockProjection,
+    datumInfoByHash = new Map<string, string>()
+): void => {
+    try {
+        assertBlockDependenciesOrdered(blockTxList);
+        if (hasDuplicateSuccessfulInputs(blockTxList)) throw new Error('Observed duplicate successful input in staged block');
+        assertObservedInputReferences(blockTxList);
+        if (hasUnresolvedPreviewHandleDatum(NETWORK, blockTxList, datumInfoByHash)) throw new Error('unresolved Preview Handle datum in staged block');
+        if (hasMismatchedPreviewHandleDatum(NETWORK, blockTxList, datumInfoByHash)) throw new Error('Preview Handle datum mismatch in staged block');
+        const repository = new HandlesRepository(projection);
+        for (const transaction of blockTxList) {
+            applyScannerBlockEffects(block, [transaction], projection, repository, datumInfoByHash);
+        }
+    } catch (error) {
+        try {
+            projection.discard();
+        } catch (cleanupError) {
+            throw new AggregateError([error, cleanupError], 'Scanner staging failed and draft cleanup was not confirmed');
+        }
+        throw error;
+    }
+};
+
+// The caller must first admit a complete parent-linked block from its source.
+// This is not connected to the legacy scan loop until that admission and rewind coverage exist.
+const publishStagedScannerBlock = async (
+    projection: BlockProjection,
+    live: ScannerStore,
+    owner: string,
+    block: { hash: string; slot: number; previousHash: string },
+    tip: { hash: string; slot: number }
+): Promise<void> => {
+    let ticket: ReturnType<BlockProjection['publicationTicket']>;
+    try {
+        ticket = projection.publicationTicket(block);
+        if (!/^[a-f0-9]{64}$/.test(tip.hash) || !Number.isSafeInteger(tip.slot) || tip.slot < block.slot) throw new Error('Invalid scanner publication tip');
+        await projection.computeRoot();
+    } catch (error) {
+        try {
+            projection.discard();
+        } catch (cleanupError) {
+            throw new AggregateError([error, cleanupError], 'Scanner publication preparation failed and draft cleanup was not confirmed');
+        }
+        throw error;
+    }
+    try {
+        projection.publish(block, tip);
+    } catch (error) {
+        if (!projection.hasUnresolvedPublication) {
+            try {
+                projection.discard();
+            } catch (cleanupError) {
+                throw new AggregateError([error, cleanupError], 'Scanner publication failed before dispatch and draft cleanup was not confirmed');
+            }
+        }
+        throw error;
+    }
+    // Acknowledgement atomically cleans the private draft and removes the ticket
+    // after proving publication under the lease, including on a later invocation.
+    if (acknowledgeBlockPublication(live, ticket, owner) !== 'published') {
+        throw new Error('Block publication acknowledgement is unresolved');
+    }
+    projection.discard();
+};
+
+const processScannerBlock = (
+    block: { id: string; slot: number },
+    blockTxList: KoiosTxInfo[],
+    tip: { hash: string; slot: number },
+    datumInfoByHash = new Map<string, string>()
+) => {
+    applyScannerBlockEffects(block, blockTxList, store, handlesRepo, datumInfoByHash);
     handlesRepo.setMetrics({
         currentSlot: block.slot,
         currentBlockHash: block.id,
@@ -1235,7 +1498,7 @@ const scanWithDemeter = async (metrics: ReturnType<HandlesRepository['getMetrics
             );
         });
     } catch (error) {
-        if (isRequestDeadlineError(error)) throw error;
+        if (isRequestDeadlineError(error) || error instanceof DemeterSourceProofError) throw error;
         // A resume point on an orphaned fork makes Demeter cancel WatchTx instead of emitting `undo`,
         // so without this the scanner retries the same dead cursor forever (preprod stalled
         // 2026-09-21 -> 09-24 while /health said "current"). Route it into canonical rollback.
@@ -1248,7 +1511,27 @@ const scanWithDemeter = async (metrics: ReturnType<HandlesRepository['getMetrics
     store.trimScannedBlocksToRecent(3000);
 };
 
-const scan = async () => {
+// Returns the first place `blocks` fails to extend the cursor in chain and slot order.
+const findForwardChainBreak = (cursorHash: string, cursorSlot: number, blocks: { hash: string; slot: number; previous_block?: string }[]): string | undefined => {
+    let expectedParent = cursorHash;
+    let previousSlot = cursorSlot;
+    const seen = new Set([cursorHash]);
+    if (!cursorHash || !Number.isSafeInteger(cursorSlot) || cursorSlot <= 0) return 'invalid stored cursor';
+    for (const block of blocks) {
+        if (block.previous_block !== expectedParent) {
+            return `block ${block.hash} (slot ${block.slot}) reports parent ${block.previous_block ?? 'none'}, expected ${expectedParent}`;
+        }
+        if (!block.hash || seen.has(block.hash) || !Number.isSafeInteger(block.slot) || block.slot <= previousSlot) {
+            return `block ${block.hash} has a repeated identity or invalid slot ${block.slot}`;
+        }
+        seen.add(block.hash);
+        expectedParent = block.hash;
+        previousSlot = block.slot;
+    }
+    return undefined;
+};
+
+const scan = async (leaseOwner?: string, onFinalizationFence?: (owner: string) => void) => {
     Logger.local(`Running scan...`);
     const metrics = handlesRepo.getMetrics();
     const scanStartedAt = Date.now();
@@ -1261,10 +1544,21 @@ const scan = async () => {
     const startingCurrentSlot = Number(metrics.currentSlot ?? 0);
     // Is scanning fast enough to do this without MAX_TIP_SLOTS? Or a much higher one?
     handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.SCANNING, lockLambdasTimestamp: Date.now() });
+    let fatalScanError: unknown;
     try {
         if (isDemeterScannerEnabled()) {
             const tip = await getLatestChainTip();
-            const gap = tip?.slot ? tip.slot - startingCurrentSlot : 0;
+            // An unknown tip is not "near tip": sizing the gap as 0 would resume WatchTx from a possibly
+            // days-old intersect, which the provider answers with silent cancels. Hold; the cursor stays put.
+            if (!tip?.slot) {
+                Logger.log({
+                    message: 'Chain tip unavailable; holding the Demeter scan without moving the cursor.',
+                    category: LogCategory.WARN,
+                    event: 'scannerLambda.demeterTipUnavailable'
+                });
+                return false;
+            }
+            const gap = tip.slot - startingCurrentSlot;
             if (gap <= DEMETER_MAX_RESUME_SLOTS) {
                 await scanWithDemeter(metrics, scanBreadcrumb);
                 return;
@@ -1277,7 +1571,7 @@ const scan = async () => {
         }
 
         scanBreadcrumb('fetchPaginatedResults_start', `from=${metrics.currentBlockHash}`);
-        let bResp: { hash: string; slot: number; confirmations: number; tx_count?: number }[] = await fetchPaginatedResults(
+        let bResp: { hash: string; slot: number; confirmations: number; tx_count?: number; previous_block?: string }[] = await fetchPaginatedResults(
             `blocks/${metrics.currentBlockHash}/next`,
             SCANNER_MAX_BLOCKS_PER_INVOCATION + 1,
             koiosAdmission()
@@ -1291,6 +1585,20 @@ const scan = async () => {
                 event: 'scannerLambda.chunkedBacklog'
             });
             bResp = bResp.slice(0, SCANNER_MAX_BLOCKS_PER_INVOCATION);
+        }
+        // The cursor only ever advances over complete, directly linked blocks. A successor list with a missing
+        // block, a first block that does not extend the cursor, or no parent link would let the cursor skip
+        // a block and its transactions for good. Refuse the whole list before anything is fetched or applied.
+        if (isDemeterScannerEnabled()) {
+            const chainBreak = findForwardChainBreak(`${metrics.currentBlockHash ?? ''}`, startingCurrentSlot, bResp);
+            if (chainBreak) {
+                Logger.log({
+                    message: `Provider successor list is not a contiguous chain from the stored cursor; holding without applying any block: ${chainBreak}`,
+                    category: LogCategory.WARN,
+                    event: 'scannerLambda.demeterSuccessorGap'
+                });
+                return false;
+            }
         }
         if (!bResp.length) {
             const currentSlot = Number(metrics.currentSlot ?? 0);
@@ -1321,7 +1629,7 @@ const scan = async () => {
                 // forward scan returned nothing. We need a deeper sweep than the periodic check's
                 // default, because the canonical predecessor could be further back. 2160 is the
                 // Cardano protocol's rollback limit; anything deeper requires a full S3 reimport.
-                await processRollback({ currentSlot, rollbackOffset: 2160, suppressNotify: true });
+                await processRollback({ currentSlot, rollbackOffset: 2160, suppressNotify: true, leaseOwner });
                 scanBreadcrumb('staleHead_rollback_done');
                 return;
             }
@@ -1371,22 +1679,65 @@ const scan = async () => {
                 blockTxRows.length = 0;
                 blockTxRows.push(...kept, ...await fetchBlockfrostTxHashes(shortBlockHashes, koiosAdmission()));
             }
+            const requestedBlocks = new Set(blockChunk.map(block => block.hash));
+            const listedTransactions = new Set<string>();
+            for (const row of blockTxRows) {
+                if (row?.block_hash && !requestedBlocks.has(row.block_hash)) {
+                    throw new ProviderSourceProofError('Unexpected provider block transaction listing in scan chunk');
+                }
+                if (row?.tx_hash && listedTransactions.has(row.tx_hash)) {
+                    throw new ProviderSourceProofError('Duplicate provider transaction listing in scan chunk');
+                }
+                if (row?.tx_hash) listedTransactions.add(row.tx_hash);
+            }
             const blockTxCountByBlock = blockTxRows.reduce<Map<string, number>>((acc, r) => { acc.set(r.block_hash, (acc.get(r.block_hash) ?? 0) + 1); return acc; }, new Map());
+            if (blockChunk.some(block => typeof block.tx_count === 'number' && (blockTxCountByBlock.get(block.hash) ?? 0) > block.tx_count)) {
+                throw new ProviderSourceProofError('Provider transaction listing exceeds the block transaction count');
+            }
             const txHashes = [...new Set(blockTxRows.map((r) => r.tx_hash))];
             scanBreadcrumb('getBatchedTxHashes_done', `txCount=${txHashes.length} source=block_txs`);
             scanBreadcrumb('getBatchedTxInfo_start');
             const txList = await getBatchedTxInfoWithFallback(txHashes);
+            // Duplicate detail rows would apply one transaction twice, even if the
+            // missing transaction is subsequently filled from Blockfrost.
+            const requestedTx = new Set(txHashes);
+            const listedBlockByTx = new Map(blockTxRows.filter(row => row?.tx_hash && row.block_hash).map(row => [row.tx_hash, row.block_hash]));
+            const receivedTx = new Set<string>();
+            const checkTxDetails = (tx: KoiosTxInfo) => {
+                if (tx?.tx_hash && !requestedTx.has(tx.tx_hash)) {
+                    throw new ProviderSourceProofError('Unexpected provider transaction details in scan chunk');
+                }
+                if (tx?.tx_hash && receivedTx.has(tx.tx_hash)) {
+                    throw new ProviderSourceProofError('Duplicate provider transaction details in scan chunk');
+                }
+                const listedBlock = listedBlockByTx.get(tx?.tx_hash);
+                if (listedBlock && tx?.block_hash && listedBlock !== tx.block_hash) {
+                    throw new ProviderSourceProofError('Provider transaction block association contradicts its listing');
+                }
+                if (tx?.tx_hash) receivedTx.add(tx.tx_hash);
+            };
+            for (const tx of txList) checkTxDetails(tx);
             // Koios tx_info can return a shortened array; fetch the missing txs from Blockfrost.
-            const receivedTx = new Set(txList.map((t) => t.tx_hash));
             for (const txHash of txHashes) {
                 if (receivedTx.has(txHash)) continue;
                 checkDeadline('tx_info_short_fallback');
-                txList.push(await fetchBlockfrostTxInfo(txHash, koiosAdmission()));
+                const fallback = await fetchBlockfrostTxInfo(txHash, koiosAdmission());
+                checkTxDetails(fallback);
+                txList.push(fallback);
             }
             scanBreadcrumb('getBatchedTxInfo_done', `txInfoCount=${txList.length}`);
+            if (hasDuplicateSuccessfulInputs(txList)) {
+                throw new ProviderSourceProofError('Provider successful transactions consume the same input in a scan chunk');
+            }
             scanBreadcrumb('getBatchedDatumInfo_start');
             const datumInfoByHash = await getBatchedDatumInfoWithFallback(txList);
             scanBreadcrumb('getBatchedDatumInfo_done', `datumCount=${datumInfoByHash.size}`);
+            if (hasUnresolvedPreviewHandleDatum(NETWORK, txList, datumInfoByHash)) {
+                throw new ProviderSourceProofError('Provider did not resolve a Handle output datum');
+            }
+            if (hasMismatchedPreviewHandleDatum(NETWORK, txList, datumInfoByHash)) {
+                throw new ProviderSourceProofError('Provider Handle output datum bytes do not match their hash');
+            }
             const txInfoByBlockHash = new Map<string, KoiosTxInfo[]>();
             for (const tx of txList) {
                 const blockHash = tx?.block_hash;
@@ -1434,7 +1785,20 @@ const scan = async () => {
                     );
                     return;
                 }
-                const blockTxList = txInfoByBlockHash.get(b.hash) ?? [];
+                let blockTxList = txInfoByBlockHash.get(b.hash) ?? [];
+                if (isDemeterScannerEnabled()) {
+                    try {
+                        blockTxList = orderCompleteBlockTransactions(
+                            { hash: b.hash, slot: b.slot, transactionCount: b.tx_count! },
+                            blockTxRows.filter(row => row.block_hash === b.hash).map(row => row.tx_hash),
+                            blockTxList
+                        );
+                    } catch (error: any) {
+                        reportCoveragePause('scannerLambda.blockOrdering.coverageIncompletePause', b.hash,
+                            `Block transaction order or coverage is unproved for ${b.hash} (slot ${b.slot}): ${error.message}`);
+                        return false;
+                    }
+                }
                 processScannerBlock(
                     { id: b.hash, slot: b.slot },
                     blockTxList,
@@ -1453,6 +1817,22 @@ const scan = async () => {
                 message: `${error.message}. Pausing this invocation — next invocation will resume from last saved block.`,
                 category: LogCategory.INFO,
                 event: 'scannerLambda.deadlineReached'
+            });
+            return false;
+        }
+        if (error instanceof ProviderSourceProofError) {
+            Logger.log({
+                message: `${error.message}. Holding the scanner cursor until source proof is available.`,
+                category: LogCategory.WARN,
+                event: 'scannerLambda.providerSourceProofUnavailable'
+            });
+            return false;
+        }
+        if (error instanceof DemeterSourceProofError) {
+            Logger.log({
+                message: `${error.message}. Holding the scanner cursor until source proof is available.`,
+                category: LogCategory.WARN,
+                event: 'scannerLambda.demeterSourceProofUnavailable'
             });
             return false;
         }
@@ -1475,7 +1855,7 @@ const scan = async () => {
             const rollbackSlot = Number(metrics.currentSlot ?? 0);
             const chainTip = await getLatestChainTip();
             const gapBlocks = Math.ceil((Math.max(0, Number(chainTip?.slot ?? 0) - rollbackSlot) / AVERAGE_SLOTS_PER_BLOCK) * 1.5);
-            await processRollback({ currentSlot: rollbackSlot, rollbackOffset: Math.max(2160, gapBlocks), suppressNotify: true });
+            await processRollback({ currentSlot: rollbackSlot, rollbackOffset: Math.max(2160, gapBlocks), suppressNotify: true, leaseOwner });
             return;
         }
         if (isRetriableKoiosError(error)) {
@@ -1495,35 +1875,63 @@ const scan = async () => {
             return false;
         }
         Logger.log({ message: `Error in scanner lambda: ${error.message}`, category: LogCategory.ERROR, event: 'scannerLambda.error' });
+        fatalScanError = error;
         throw error;
     } finally {
-        // Rebuild whenever currentSlot changed this invocation — the scan loop
-        // advances currentSlot and IndexNames.HANDLE per-block, so any exit
-        // path (including a deadline-terminated one) that committed blocks
-        // must refresh stored mpt_root_hash, or /mpt-root will report a hash
-        // from an earlier handle-set state. Also rebuild when a previous
-        // invocation flagged a failed rebuild — retry across invocations until
-        // it succeeds, so a transient Valkey blip can't leave a stale hash
-        // pinned indefinitely.
-        const endingCurrentSlot = Number(handlesRepo.getMetrics().currentSlot ?? 0);
-        const slotChanged = endingCurrentSlot !== startingCurrentSlot;
-        const rebuildPending = isMptRebuildPending();
-        if (slotChanged || rebuildPending) {
+        // Change the lease token atomically with the ticket check. A PREPARE
+        // delayed beyond this point cannot use the old owner during finalization.
+        let holdReason: 'pending' | 'lease-lost' | undefined;
+        if (leaseOwner) {
+            if (!onFinalizationFence) throw new Error('Scanner finalization owner handoff is required');
+            const closingOwner = `${leaseOwner}:finalizing`;
+            let result: ReturnType<typeof fenceBlockPublicationFinalization>;
             try {
-                scanBreadcrumb('buildMptRootHash_start', rebuildPending ? 'retryPending=true' : '');
-                await buildAndStoreMptRootHash(store);
-                scanBreadcrumb('buildMptRootHash_done');
-                if (rebuildPending) clearMptRebuildPending();
-            } catch (mptError: any) {
-                setMptRebuildPending();
-                Logger.log({
-                    message: `Failed to rebuild mpt_root_hash in scan finally: ${mptError?.message ?? mptError}. Flagged for retry on next invocation.`,
-                    category: LogCategory.ERROR,
-                    event: 'scannerLambda.buildMptRootHash.error'
-                });
+                result = fenceBlockPublicationFinalization(store, leaseOwner, closingOwner);
+            } catch (error) {
+                if (fatalScanError) throw new AggregateError([fatalScanError, error], 'Scanner finalization fence failed after a scan failure');
+                throw error;
             }
+            if (result === 'fenced') {
+                leaseOwner = closingOwner;
+                onFinalizationFence(closingOwner);
+            } else holdReason = result;
+        } else if (readPendingBlockPublication(store)) holdReason = 'pending';
+        if (holdReason) {
+            Logger.log({ message: `Scanner finalization held: ${holdReason}.`, category: LogCategory.WARN, event: 'scannerLambda.publicationFinalizationHeld' });
+            if (fatalScanError) throw fatalScanError;
+            throw new UnresolvedBlockPublicationError(holdReason);
+        } else {
+            // Rebuild whenever currentSlot changed this invocation — the scan loop
+            // advances currentSlot and IndexNames.HANDLE per-block, so any exit
+            // path (including a deadline-terminated one) that committed blocks
+            // must refresh stored mpt_root_hash, or /mpt-root will report a hash
+            // from an earlier handle-set state. Also rebuild when a previous
+            // invocation flagged a failed rebuild — retry across invocations until
+            // it succeeds, so a transient Valkey blip can't leave a stale hash
+            // pinned indefinitely.
+            const endingCurrentSlot = Number(handlesRepo.getMetrics().currentSlot ?? 0);
+            const slotChanged = endingCurrentSlot !== startingCurrentSlot;
+            const rebuildPending = isMptRebuildPending();
+            if ((slotChanged || rebuildPending) && ownsScannerState(leaseOwner)) {
+                try {
+                    scanBreadcrumb('buildMptRootHash_start', rebuildPending ? 'retryPending=true' : '');
+                    if (previewLease(leaseOwner)) await rebuildPendingMpt(leaseOwner, rebuildPending);
+                    else {
+                        await buildAndStoreMptRootHash(store);
+                        if (rebuildPending) clearMptRebuildPending();
+                    }
+                    scanBreadcrumb('buildMptRootHash_done');
+                } catch (mptError: any) {
+                    if (ownsScannerState(leaseOwner)) publishScannerState(leaseOwner, setMptRebuildPending);
+                    Logger.log({
+                        message: `Failed to rebuild mpt_root_hash in scan finally: ${mptError?.message ?? mptError}.`,
+                        category: LogCategory.ERROR,
+                        event: 'scannerLambda.buildMptRootHash.error'
+                    });
+                }
+            }
+            if (ownsScannerState(leaseOwner)) publishScannerState(leaseOwner, () => handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED }));
         }
-        handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED });
     }
 };
 
@@ -1540,7 +1948,7 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
     store.initialize();
     logBreadcrumb('store_initialized');
     const isReindexShortcut = shouldTriggerReindexShortcut(event);
-    const leaseOwner = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let leaseOwner = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const leaseAcquired = acquireScannerLease(leaseOwner);
     if (!leaseAcquired) {
         // Lease is held by another scanner invocation. Scheduled cron ticks just skip.
@@ -1560,6 +1968,12 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
 
     let heartbeat: NodeJS.Timeout | undefined;
     try {
+        // A previous invocation may have lost its publication reply. Resolve its
+        // durable marker before initialization, import, rollback, or another scan.
+        if (!reconcilePendingPublication(leaseOwner)) {
+            if (isReindexShortcut) return buildFunctionUrlResponse(409, { message: 'Scanner publication outcome is unresolved.' });
+            return;
+        }
         if (leaseAcquired) {
             heartbeat = setInterval(() => {
                 try {
@@ -1658,7 +2072,11 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
         }
 
         logBreadcrumb('scan_start');
-        if (await scan() === false) return;
+        if (await scan(leaseOwner, owner => {
+            unregisterSnapshotScannerOwner(leaseOwner);
+            leaseOwner = owner;
+            registerSnapshotScannerOwner(owner);
+        }) === false) return;
         logBreadcrumb('scan_done');
 
         logBreadcrumb('mpt_root_check_start');
@@ -1699,7 +2117,7 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
                     event: 'scannerLambda.rollbackCheckDeferred'
                 });
             } else {
-                await checkRollback();
+                await checkRollback({ leaseOwner });
             }
         }
         logBreadcrumb('rollback_check_done');
@@ -1710,6 +2128,7 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
             body: ''
         };
     } catch (error: any) {
+        if (error instanceof UnresolvedBlockPublicationError) return;
         if (isRequestDeadlineError(error)) {
             Logger.log({
                 message: `${error.message}. Exiting gracefully — next invocation will resume from last saved block.`,
@@ -1742,12 +2161,17 @@ export const lambdaHandler = async (event: AWSLambda.ALBEvent | AWSLambda.APIGat
 export type SideloadMode = 'reimport' | 'reindex' | 'both' | 'auto' | 'detect';
 export const runSideload = async (mode: SideloadMode = 'auto') => {
     store.initialize();
-    await ensureInitialized();
-    const m = handlesRepo.getMetrics();
-    const reimportNeeded = Number(store.getUTxOSchemaVersion()) > Number(m.utxoSchemaVersion ?? 0) || !m.currentBlockHash || !m.currentSlot;
-    const reindexNeeded = Number(store.getIndexSchemaVersion()) > Number(m.indexSchemaVersion ?? 0);
-    if (mode === 'detect') return { reimportNeeded, reindexNeeded, ranReimport: false, ranReindex: false, ran: false };
-
+    const requirements = () => {
+        const m = handlesRepo.getMetrics();
+        return {
+            reimportNeeded: Number(store.getUTxOSchemaVersion()) > Number(m.utxoSchemaVersion ?? 0) || !m.currentBlockHash || !m.currentSlot,
+            reindexNeeded: Number(store.getIndexSchemaVersion()) > Number(m.indexSchemaVersion ?? 0)
+        };
+    };
+    if (mode === 'detect') {
+        await ensureInitialized();
+        return { ...requirements(), ranReimport: false, ranReindex: false, ran: false };
+    }
     const owner = `sideload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     if (!acquireScannerLease(owner)) {
         throw new Error('Scanner lease is held (a scan or another sideload is active). Retry shortly.');
@@ -1755,9 +2179,12 @@ export const runSideload = async (mode: SideloadMode = 'auto') => {
     let ranReimport = false;
     let ranReindex = false;
     try {
+        if (!reconcilePendingPublication(owner)) throw new Error('Scanner publication outcome is unresolved');
+        await ensureInitialized();
+        const { reimportNeeded, reindexNeeded } = requirements();
         if (mode === 'reimport' || mode === 'both' || (mode === 'auto' && reimportNeeded)) {
             Logger.log({ message: 'Sideload: running REIMPORT (ensureUTxOsReady)', category: LogCategory.NOTIFY, event: 'scannerSideload.reimport' });
-            await ensureUTxOsReady();
+            await ensureUTxOsReady(mode === 'reimport' || mode === 'both');
             ranReimport = true;
         }
         if (mode === 'reindex' || mode === 'both' || (mode === 'auto' && reindexNeeded)) {
@@ -1765,15 +2192,17 @@ export const runSideload = async (mode: SideloadMode = 'auto') => {
             await processReindex();
             ranReindex = true;
         }
+        return { reimportNeeded, reindexNeeded, ranReimport, ranReindex, ran: ranReimport || ranReindex };
     } finally {
         releaseScannerLease(owner);
     }
-    return { reimportNeeded, reindexNeeded, ranReimport, ranReindex, ran: ranReimport || ranReindex };
 };
 
 export const Internal = {
     checkRollback,
     processScannerBlock,
+    stageOrderedScannerBlockEffects,
+    publishStagedScannerBlock,
     processRollback,
     processReindex,
     scan,

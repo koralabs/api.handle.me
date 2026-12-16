@@ -2,7 +2,7 @@ import { deflateSync } from 'zlib';
 import { IndexNames, NETWORK, UTxOFunctionName } from '@koralabs/kora-labs-common';
 import { registerSnapshotScannerOwner, unregisterSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { RedisHandlesStore } from './index';
-import { getApiCacheTag, getApiIndexKey, getApiMetricsKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from './keys';
+import { getApiCacheTag, getApiIndexKey, getApiMetricsKey, getApiScannerLeaseKey, getApiScannerRecoveryKey, getApiSnapshotGenerationKey } from './keys';
 
 // Real RedisHandlesStore + real Valkey sync worker + disposable local Valkey; only the snapshot HTTP body is faked.
 const DIGIT_ONLY_DATUM = '49626967706170610000';
@@ -93,7 +93,8 @@ describe('snapshot import publication against a real Valkey', () => {
         expect(Object.fromEntries(call('hgetall', getApiMetricsKey()).map((e: any) => [String(e.field), String(e.value)])))
             .toMatchObject({ currentSlot: '20', currentBlockHash: snapshot().hash });
         expect(scanAll(STAGE_PATTERN)).toEqual([]);
-        expect(scanAll(`${getApiCacheTag()}:snapshot_loader:*`)).toEqual([]);
+        expect(scanAll(`${getApiCacheTag()}:snapshot_loader:*`)).toEqual([getApiSnapshotGenerationKey()]);
+        expect(String(call('get', getApiSnapshotGenerationKey()))).toMatch(/^[a-f0-9-]{36}$/);
         expect(String(call('get', getApiScannerLeaseKey()))).toBe(OWNER);
         expect(String(call('get', getApiScannerRecoveryKey()))).toBe('recovery-original');
         expect(String(call('get', FOREIGN))).toBe('keep');

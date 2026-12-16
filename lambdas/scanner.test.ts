@@ -1,8 +1,8 @@
-import { AssetNameLabel, IndexNames, LockedLambdaReason, UTxOFunctionName } from '@koralabs/kora-labs-common';
+import { AssetNameLabel, HANDLE_POLICIES, IndexNames, LockedLambdaReason, UTxOFunctionName } from '@koralabs/kora-labs-common';
 import { HandlesRepository } from '../repositories/handlesRepository';
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { getHandlesStore, RedisHandlesStore } from '../stores/redis';
-import { getApiMptRebuildPendingKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
+import { getApiMptRebuildPendingKey, getApiScannerLeaseKey, getApiScannerPublicationKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
 import * as helpers from '../utils/helpers';
 import * as demeterService from '../services/demeter/utxorpc.service';
 import type { KoiosTxInfo } from '../interfaces/provider.interface';
@@ -94,7 +94,10 @@ const loadScannerModule = () => {
                 });
             }
         });
-        scannerModule = require('./scanner.app');
+        scannerModule = {
+            ...require('./scanner.app'),
+            ProviderSourceProofError: require('../utils/providerSourceProofError').ProviderSourceProofError
+        };
     });
     return scannerModule;
 };
@@ -109,6 +112,7 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
         initialize: jest.fn(),
         getValuesFromIndexedSet: jest.fn(),
         getValuesFromOrderedSet: jest.fn(),
+        getHashFromIndex: jest.fn(),
         pipeline: jest.fn((commands: CallableFunction) => {
             commands();
             return pipelineResponses.shift() ?? [];
@@ -132,7 +136,7 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
             }
             if (cmd === 'get') {
                 const [key] = args;
-                return kvStore.get(key);
+                return key === getApiScannerPublicationKey() ? (kvStore.get(key) ?? null) : kvStore.get(key);
             }
             if (cmd === 'pexpire') {
                 const [key] = args;
@@ -148,6 +152,13 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
                 // atomic lease renew/release. Only handles the scripts actually
                 // shipped in scanner.app.ts; unknown scripts return undefined.
                 const [cmdArgs] = args as [string[]];
+                if (cmdArgs?.[0] === 'EVAL' && cmdArgs[2] === '2' && cmdArgs[1].includes("PSETEX', KEYS[1], ttl")) {
+                    const [, , , leaseKey, ticketKey, owner, closingOwner] = cmdArgs;
+                    if (kvStore.get(leaseKey) !== owner) return 0;
+                    if (kvStore.has(ticketKey)) return -1;
+                    kvStore.set(leaseKey, closingOwner);
+                    return 1;
+                }
                 if (cmdArgs?.[0] === 'EVAL' && cmdArgs[2] === '1') {
                     const script = `${cmdArgs[1] ?? ''}`;
                     const key = cmdArgs[3];
@@ -179,7 +190,10 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
         addScannedBlocks: jest.fn(),
         getScannedBlockHashesInRange: jest.fn().mockReturnValue(new Set<string>()),
         listAllScannedBlocks: jest.fn().mockReturnValue([]),
-        trimScannedBlocksToRecent: jest.fn()
+        trimScannedBlocksToRecent: jest.fn(),
+        recordHandleBurn: jest.fn(),
+        listHandleBurns: jest.fn().mockReturnValue([]),
+        removeHandleBurns: jest.fn()
     };
 
     const handlesRepo = {
@@ -201,6 +215,7 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
         getStartingPoint: jest.fn().mockResolvedValue({ id: 'start_hash', slot: 130 }),
         getUTxO: jest.fn(),
         removeHandle: jest.fn(),
+        removeUTxO: jest.fn(),
         removeUTxOs: jest.fn(),
         setMetrics: jest.fn(),
         updateHandleIndexes: jest.fn(),
@@ -216,7 +231,7 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
     mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
     mockedHelpers.fetchKoios.mockResolvedValue([] as never);
     mockedHelpers.fetchBlockfrostTxHashes.mockResolvedValue([] as never);
-    mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: '', block_hash: '', block_height: 0, absolute_slot: 0, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+    mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: '', block_hash: '', block_height: 0, valid_contract: true, absolute_slot: 0, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
     mockedHelpers.fetchBlockfrostDatumCbor.mockResolvedValue(null as never);
     mockedDemeter.isDemeterScannerEnabled.mockReturnValue(false);
     mockedGetHandleNameFromAssetName.mockImplementation((assetName: string) => ({
@@ -259,6 +274,68 @@ describe('Scanner lambda unit tests', () => {
                 scan: expect.any(Function)
             })
         );
+    });
+
+    it.each([0, 1])('holds or resumes scanner initialization according to ticket acknowledgement (%i)', async acknowledged => {
+        // Invariant: a new invocation cannot scan or initialize while an earlier publication remains unknown.
+        // Removing the entry gate initializes even when the boundary returns unknown (0).
+        const { store, handlesRepo, scannerModule } = setup();
+        const ticket = { id: '00000000-0000-4000-8000-000000000000', start: { hash: 'a1'.repeat(32), slot: 100 },
+            block: { hash: 'b2'.repeat(32), slot: 110, previousHash: 'a1'.repeat(32) }, snapshotGeneration: '' };
+        store.redisClientCall('set', getApiScannerPublicationKey(), JSON.stringify(ticket));
+        const call = store.redisClientCall.getMockImplementation()!;
+        store.redisClientCall.mockImplementation((command: string, ...args: any[]) => {
+            if (command === 'customCommand' && args[0][1].includes('h.publicationId ~= p.id')) {
+                if (acknowledged) call('del', [getApiScannerPublicationKey()]);
+                return acknowledged;
+            }
+            return call(command, ...args);
+        });
+        handlesRepo.getMetrics.mockReturnValue({ lockLambdas: LockedLambdaReason.ROLLBACK, currentSlot: 100 });
+        await scannerModule.lambdaHandler({} as any, {} as any);
+        if (acknowledged) {
+            expect(handlesRepo.getMetrics).toHaveBeenCalled();
+            expect(store.redisClientCall('get', getApiScannerPublicationKey())).toBeNull();
+        } else {
+            expect(handlesRepo.getMetrics).not.toHaveBeenCalled();
+            expect(store.redisClientCall('get', getApiScannerPublicationKey())).toEqual(JSON.stringify(ticket));
+        }
+        expect(mockedHelpers.blockfrostApiCall).not.toHaveBeenCalled();
+    });
+
+    it('holds a sideload before initialization when an earlier publication is unresolved', async () => {
+        // Invariant: reindex or import cannot overwrite an unresolved staged publication.
+        // Removing the sideload gate reaches repository initialization and schema checks.
+        const { store, handlesRepo, scannerModule } = setup();
+        const ticket = { id: '00000000-0000-4000-8000-000000000000', start: { hash: 'a1'.repeat(32), slot: 100 },
+            block: { hash: 'b2'.repeat(32), slot: 110, previousHash: 'a1'.repeat(32) }, snapshotGeneration: '' };
+        store.redisClientCall('set', getApiScannerPublicationKey(), JSON.stringify(ticket));
+        const call = store.redisClientCall.getMockImplementation()!;
+        store.redisClientCall.mockImplementation((command: string, ...args: any[]) => {
+            if (command === 'customCommand' && args[0][1].includes('h.publicationId ~= p.id')) return 0;
+            return call(command, ...args);
+        });
+        await expect(scannerModule.runSideload('auto')).rejects.toThrow('publication outcome is unresolved');
+        expect(handlesRepo.initialize).not.toHaveBeenCalled();
+        expect(handlesRepo.getMetrics).not.toHaveBeenCalled();
+        expect(store.getUTxOSchemaVersion).not.toHaveBeenCalled();
+        expect(store.redisClientCall('get', getApiScannerPublicationKey())).toEqual(JSON.stringify(ticket));
+        expect(mockedHelpers.fetchKoios).not.toHaveBeenCalled();
+    });
+
+    it('holds before initialization when the pending-ticket read has no worker reply', async () => {
+        // Invariant: a missing worker response is not evidence that no publication is pending.
+        // Treating undefined like Redis null would start initialization and fail these assertions.
+        const { store, handlesRepo, scannerModule } = setup();
+        const call = store.redisClientCall.getMockImplementation()!;
+        store.redisClientCall.mockImplementation((command: string, ...args: any[]) => {
+            if (command === 'get' && args[0] === getApiScannerPublicationKey()) return undefined;
+            return call(command, ...args);
+        });
+        await expect(scannerModule.lambdaHandler({} as any, {} as any)).rejects.toThrow('Publication ticket read was not confirmed');
+        expect(handlesRepo.getMetrics).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalled();
+        expect(mockedHelpers.blockfrostApiCall).not.toHaveBeenCalled();
     });
 
     it('returns early when lambdas are locked', async () => {
@@ -326,7 +403,8 @@ describe('Scanner lambda unit tests', () => {
         expect(handlesRepo.setMetrics).toHaveBeenLastCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
     });
 
-    it('uses Koios tip height when Blockfrost latest is unavailable during rollback', async () => {
+    it('does not ask hosted Koios for a tip when the Preview REST tip is unavailable during rollback', async () => {
+        // Failure caught: a Demeter REST outage sending the rollback window sizing to preview.koios.rest.
         const { handlesRepo, scannerModule } = setup();
         handlesRepo.getMetrics.mockReturnValue({
             currentSlot: 130,
@@ -334,15 +412,13 @@ describe('Scanner lambda unit tests', () => {
             lockLambdas: LockedLambdaReason.UNLOCKED
         });
         mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: false } as any);
-        mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
-            if (path === 'tip') return [{ hash: 'koios_tip_hash', abs_slot: 130, block_height: 5000 }] as never;
-            return [] as never;
-        });
-        mockedHelpers.fetchPaginatedResults.mockResolvedValue([] as never);
+        mockedHelpers.fetchKoios.mockResolvedValue([{ hash: 'koios_tip_hash', abs_slot: 130, block_height: 5000 }] as never);
 
         await expect(scannerModule.Internal.checkRollback({ currentSlot: 130, lastMaxRollbackCheck: Date.now() })).resolves.toBeUndefined();
 
-        expect(mockedHelpers.fetchPaginatedResults).toHaveBeenCalledWith('blocks/4980/next', Infinity, { minIntervalMs: 0, beforeStart: expect.any(Function) });
+        expect(mockedHelpers.fetchKoios).not.toHaveBeenCalled();
+        expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ lastSlot: 130, tipBlockHash: '' }));
     });
 
     it('filters unrelated handles from latest rollback UTxOs before index refresh', async () => {
@@ -675,7 +751,7 @@ describe('Scanner lambda unit tests', () => {
         });
     });
 
-    it('scan falls back to Koios tip when Blockfrost latest is unavailable and there are no forward blocks', async () => {
+    it('scan keeps an unknown tip instead of asking hosted Koios when the Preview REST tip is unavailable', async () => {
         const { handlesRepo, scannerModule } = setup();
         handlesRepo.getMetrics.mockReturnValue({
             currentBlockHash: 'start_hash',
@@ -685,17 +761,12 @@ describe('Scanner lambda unit tests', () => {
         });
         mockedHelpers.fetchPaginatedResults.mockResolvedValue([] as never);
         mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: false } as never);
-        mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
-            if (path === 'tip') return [{ hash: 'koios_tip_hash', abs_slot: 130, block_height: 5000 }] as never;
-            return [] as never;
-        });
+        mockedHelpers.fetchKoios.mockResolvedValue([{ hash: 'koios_tip_hash', abs_slot: 130, block_height: 5000 }] as never);
 
         await expect(scannerModule.Internal.scan()).resolves.toBeUndefined();
 
-        expect(handlesRepo.setMetrics).toHaveBeenCalledWith({
-            lastSlot: 130,
-            tipBlockHash: 'koios_tip_hash'
-        });
+        expect(mockedHelpers.fetchKoios).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).toHaveBeenCalledWith({ lastSlot: 130, tipBlockHash: '' });
     });
 
     it('scan realigns stale head metrics when rollback state already matches provider', async () => {
@@ -874,8 +945,8 @@ describe('Scanner lambda unit tests', () => {
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
                 return (parsedBody._tx_hashes ?? []).flatMap((txHash: string) => {
-                    if (txHash === 'tx_newer') return [{ tx_hash: 'tx_newer', block_hash: 'block_newer', inputs: [{ tx_hash: 'input_newer', tx_index: 0 }] }];
-                    if (txHash === 'tx_older') return [{ tx_hash: 'tx_older', block_hash: 'block_older', inputs: [{ tx_hash: 'input_older', tx_index: 1 }] }];
+                    if (txHash === 'tx_newer') return [{ tx_hash: 'tx_newer', block_hash: 'block_newer', valid_contract: true, inputs: [{ tx_hash: 'input_newer', tx_index: 0 }] }];
+                    if (txHash === 'tx_older') return [{ tx_hash: 'tx_older', block_hash: 'block_older', valid_contract: true, inputs: [{ tx_hash: 'input_older', tx_index: 1 }] }];
                     return [];
                 }) as never;
             }
@@ -934,7 +1005,7 @@ describe('Scanner lambda unit tests', () => {
         });
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
             if (path === 'block_txs') return [{ tx_hash: 'tx_1' }] as never;
-            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [] }] as never;
+            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', valid_contract: true, inputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
@@ -962,7 +1033,7 @@ describe('Scanner lambda unit tests', () => {
         mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: false } as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
             if (path === 'block_txs') return [{ tx_hash: 'tx_1' }] as never;
-            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [] }] as never;
+            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', valid_contract: true, inputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
@@ -991,6 +1062,84 @@ describe('Scanner lambda unit tests', () => {
             expect.objectContaining({ lockLambdas: LockedLambdaReason.SCANNING, lockLambdasTimestamp: expect.any(Number) })
         );
         expect(handlesRepo.setMetrics).toHaveBeenLastCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+    });
+
+    it.each(['pending', 'missing-reply'])('holds scan finalization when publication state is %s', async state => {
+        // Invariant: scanner cleanup must not publish a root or unlock while a block publication may still be in flight.
+        // Removing the finally gate rebuilds the root and unlocks after the injected provider failure.
+        const { handlesRepo, scannerModule, store } = setup();
+        handlesRepo.getMetrics
+            .mockReturnValueOnce({ currentBlockHash: 'start_hash', currentSlot: 100, lockLambdas: LockedLambdaReason.UNLOCKED })
+            .mockReturnValue({ currentBlockHash: 'later_hash', currentSlot: 105, lockLambdas: LockedLambdaReason.SCANNING });
+        const ticket = { id: '00000000-0000-4000-8000-000000000000', start: { hash: 'a1'.repeat(32), slot: 100 },
+            block: { hash: 'b2'.repeat(32), slot: 110, previousHash: 'a1'.repeat(32) }, snapshotGeneration: '' };
+        store.redisClientCall('set', getApiScannerPublicationKey(), JSON.stringify(ticket));
+        if (state === 'missing-reply') {
+            const call = store.redisClientCall.getMockImplementation()!;
+            store.redisClientCall.mockImplementation((command: string, ...args: any[]) =>
+                command === 'get' && args[0] === getApiScannerPublicationKey() ? undefined : call(command, ...args));
+        }
+        mockedHelpers.fetchPaginatedResults.mockRejectedValue(new Error('scan exploded'));
+        await expect(scannerModule.Internal.scan()).rejects.toThrow(state === 'pending' ? 'scan exploded' : 'Publication ticket read was not confirmed');
+        expect(store.setMptRootHash).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        if (state === 'pending') expect(store.redisClientCall('get', getApiScannerPublicationKey())).toEqual(JSON.stringify(ticket));
+    });
+
+    it('stops the handler before post-scan work when a publication becomes unresolved', async () => {
+        // Invariant: a pending ticket created during scanning prevents post-scan verification and rollback work.
+        // Swallowing the finalization hold lets the caught-up path query the chain after the unsafe scan.
+        const { handlesRepo, scannerModule, store } = setup();
+        handlesRepo.isCaughtUp.mockReturnValue(true);
+        const ticket = { id: '00000000-0000-4000-8000-000000000000', start: { hash: 'a1'.repeat(32), slot: 100 },
+            block: { hash: 'b2'.repeat(32), slot: 110, previousHash: 'a1'.repeat(32) }, snapshotGeneration: '' };
+        mockedHelpers.fetchPaginatedResults.mockImplementation(async () => {
+            store.redisClientCall('set', getApiScannerPublicationKey(), JSON.stringify(ticket));
+            throw Object.assign(new Error('terminated'), { code: 'UND_ERR_SOCKET' });
+        });
+        await expect(scannerModule.lambdaHandler({} as any, {} as any)).resolves.toBeUndefined();
+        expect(handlesRepo.isCaughtUp).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        expect(store.redisClientCall('get', getApiScannerPublicationKey())).toEqual(JSON.stringify(ticket));
+        expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBeUndefined();
+    });
+
+    it('hands the fenced lease to finalization and releases only the new token', async () => {
+        // Invariant: a successful finalization fence transfers the live lease to the closing owner before scanner cleanup.
+        // Failing to update the owner leaves the old token live or prevents the new owner from being released.
+        const { scannerModule, store } = setup();
+        expect(scannerModule.Internal.acquireScannerLease('owner-a')).toBe(true);
+        mockedHelpers.fetchPaginatedResults.mockRejectedValue(Object.assign(new Error('terminated'), { code: 'UND_ERR_SOCKET' }));
+        let currentOwner = 'owner-a';
+        await expect(scannerModule.Internal.scan(currentOwner, (owner: string) => { currentOwner = owner; })).resolves.toBe(false);
+        expect(currentOwner).toBe('owner-a:finalizing');
+        expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBe(currentOwner);
+        scannerModule.Internal.releaseScannerLease('owner-a');
+        expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBe(currentOwner);
+        scannerModule.Internal.releaseScannerLease(currentOwner);
+        expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBeUndefined();
+    });
+
+    it.each(['retriable', 'fatal'])('holds finalization on a lost fence reply after a %s scan error', async kind => {
+        // Invariant: an unconfirmed ownership handoff cannot rebuild the root, unlock metrics, or release the new token.
+        // Treating a missing fence reply as success would perform finalization or release the unknown owner.
+        const { handlesRepo, scannerModule, store } = setup();
+        const call = store.redisClientCall.getMockImplementation()!;
+        store.redisClientCall.mockImplementation((command: string, ...args: any[]) => {
+            const result = call(command, ...args);
+            if (command === 'customCommand' && args[0][1].includes("PSETEX', KEYS[1], ttl")) return undefined;
+            return result;
+        });
+        const failure = kind === 'fatal' ? new Error('fatal scan failure') : Object.assign(new Error('terminated'), { code: 'UND_ERR_SOCKET' });
+        mockedHelpers.fetchPaginatedResults.mockRejectedValue(failure);
+        const result = await scannerModule.lambdaHandler({} as any, {} as any).catch((error: unknown) => error);
+        if (kind === 'fatal') {
+            expect(result).toBeInstanceOf(AggregateError);
+            expect((result as AggregateError).errors).toEqual([failure, expect.objectContaining({ message: 'Scanner finalization fence was not confirmed' })]);
+        } else expect(result).toEqual(expect.objectContaining({ message: 'Scanner finalization fence was not confirmed' }));
+        expect(store.setMptRootHash).not.toHaveBeenCalled();
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        expect(String(store.redisClientCall('get', getApiScannerLeaseKey()))).toMatch(/:finalizing$/);
     });
 
     // Invariant: after every scan invocation, the persisted mpt_root_hash must
@@ -1123,7 +1272,7 @@ describe('Scanner lambda unit tests', () => {
                     throw error;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1168,7 +1317,7 @@ describe('Scanner lambda unit tests', () => {
                     } as never;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1198,7 +1347,7 @@ describe('Scanner lambda unit tests', () => {
                     throw error;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1230,7 +1379,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1273,7 +1422,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1297,7 +1446,7 @@ describe('Scanner lambda unit tests', () => {
 
     it('returns success and falls back to Blockfrost when scan block_txs remains throttled with 429', async () => {
         const { scannerModule, store } = setup();
-        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_newer', slot: 101, confirmations: 5 }] as never);
+        mockedHelpers.fetchPaginatedResults.mockImplementation(async (path: string) => (/^blocks\/\d+\/next$/.test(path) ? [] : [{ hash: 'block_newer', slot: 101, confirmations: 5 }]) as never);
         store.getValuesFromOrderedSet.mockReturnValue([]);
 
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
@@ -1339,7 +1488,7 @@ describe('Scanner lambda unit tests', () => {
 
     it('returns success when scan block_txs repeatedly times out by falling back to Blockfrost', async () => {
         const { scannerModule, store } = setup();
-        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_newer', slot: 101, confirmations: 5 }] as never);
+        mockedHelpers.fetchPaginatedResults.mockImplementation(async (path: string) => (/^blocks\/\d+\/next$/.test(path) ? [] : [{ hash: 'block_newer', slot: 101, confirmations: 5 }]) as never);
         store.getValuesFromOrderedSet.mockReturnValue([]);
 
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
@@ -1428,7 +1577,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1468,7 +1617,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'none', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'none', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1677,7 +1826,7 @@ describe('Scanner lambda unit tests', () => {
                 if (txHashes.length === 4) {
                     throw new Error('Payload too large, body length was 5305. Please ensure your request body size is below 5120 bytes');
                 }
-                return txHashes.map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return txHashes.map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', valid_contract: true, inputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1705,7 +1854,7 @@ describe('Scanner lambda unit tests', () => {
         mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_newer', slot: 101, confirmations: 5 }] as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string, _method?: string, body?: string) => {
             if (path === 'block_txs' && body?.includes('block_newer')) return [{ tx_hash: 'tx_newer' }] as never;
-            if (path === 'tx_info' && body?.includes('tx_newer')) return [{ marker: 'block_newer', inputs: [] }] as never;
+            if (path === 'tx_info' && body?.includes('tx_newer')) return [{ marker: 'block_newer', valid_contract: true, inputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation((txs: any[]) => {
@@ -1787,7 +1936,8 @@ describe('Scanner lambda unit tests', () => {
             expect.objectContaining({
                 [UTxOFunctionName.ADD_UTXO]: expect.any(Function),
                 [UTxOFunctionName.UPDATE_HANDLE_INDEXES]: expect.any(Function)
-            })
+            }),
+            false
         );
     });
 
@@ -1836,6 +1986,48 @@ describe('Scanner lambda unit tests', () => {
         expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
     });
 
+    it.each(['distinct', 'duplicate-details', 'duplicate-listing', 'duplicate-replacement', 'foreign-listing', 'overcount-listing', 'unexpected-details', 'wrong-block', 'fallback-wrong-block'])('lambdaHandler handles %s provider rows without replaying a transaction', async scenario => {
+        // Invariant: duplicate or unrequested provider rows cannot apply incorrect effects or advance the block cursor.
+        // Removing the relevant guard lets that malformed response reach the scan effects path.
+        const { handlesRepo, scannerModule, store } = setup();
+        handlesRepo.getMetrics.mockReturnValue({ lockLambdas: LockedLambdaReason.UNLOCKED, indexSchemaVersion: 1,
+            currentBlockHash: 'start_hash', currentSlot: 100, lastSlot: 100, lastMaxRollbackCheck: Date.now() });
+        mockedHelpers.fetchPaginatedResults.mockResolvedValueOnce([{ hash: 'next_block', slot: 110, confirmations: 1, tx_count: scenario === 'foreign-listing' || scenario === 'overcount-listing' ? 1 : 2 }] as never)
+            .mockResolvedValue([] as never);
+        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, json: async () => ({ hash: 'tip', slot: 110, height: 5000 }) } as never);
+        const first = { tx_hash: 'tx_first', block_hash: 'next_block', valid_contract: true, inputs: [], outputs: [], assets_minted: [] };
+        const second = { ...first, tx_hash: 'tx_second' };
+        mockedHelpers.fetchBlockfrostTxHashes.mockResolvedValue([{ block_hash: 'next_block', tx_hash: 'tx_first' },
+            { block_hash: 'next_block', tx_hash: 'tx_first' }] as never);
+        if (scenario === 'fallback-wrong-block') mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ ...second, block_hash: 'foreign_block' } as never);
+        mockedHelpers.fetchKoios.mockImplementation(async path => {
+            if (path === 'block_txs') return (scenario === 'duplicate-replacement'
+                ? [{ block_hash: 'next_block', tx_hash: 'tx_first' }]
+                : [{ block_hash: 'next_block', tx_hash: 'tx_first' },
+                    { block_hash: scenario === 'foreign-listing' ? 'foreign_block' : 'next_block', tx_hash: scenario === 'duplicate-listing' ? 'tx_first' : 'tx_second' }]) as never;
+            if (path === 'tx_info') return (scenario === 'fallback-wrong-block' ? [first] : [first,
+                scenario === 'duplicate-details' ? first : scenario === 'unexpected-details' ? { ...second, tx_hash: 'tx_foreign' } :
+                    scenario === 'wrong-block' ? { ...second, block_hash: 'foreign_block' } : second]) as never;
+            return [] as never;
+        });
+        await scannerModule.lambdaHandler({} as any, {} as any);
+        if (scenario !== 'distinct') {
+            expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            if (scenario === 'fallback-wrong-block') expect(mockedHelpers.fetchBlockfrostTxInfo).toHaveBeenCalledWith('tx_second', expect.anything());
+            else expect(mockedHelpers.fetchBlockfrostTxInfo).not.toHaveBeenCalled();
+            if (scenario === 'duplicate-listing' || scenario === 'duplicate-replacement' || scenario === 'foreign-listing' || scenario === 'overcount-listing') {
+                expect(mockedHelpers.fetchKoios.mock.calls.some(([path]) => path === 'tx_info')).toBe(false);
+                if (scenario === 'duplicate-replacement') expect(mockedHelpers.fetchBlockfrostTxHashes).toHaveBeenCalledTimes(1);
+            }
+        } else {
+            expect(store.recordScannedBlock).toHaveBeenCalledWith(110, 'next_block');
+            expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 110 }));
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledTimes(1);
+        }
+    });
+
     it('lambdaHandler runs scan+rollback and returns success payload when unlocked', async () => {
         const { handlesRepo, scannerModule, store } = setup();
         store.getIndexSchemaVersion.mockReturnValue(1);
@@ -1877,10 +2069,13 @@ describe('Scanner lambda unit tests', () => {
         expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
     });
 
-    it('lambdaHandler runs reindex from function-url shortcut with whitelisted api-key', async () => {
+    // Characterization: with heavy imports enabled, the authorized shortcut reaches reindex
+    // even if metrics reports a snapshot lock; an exclusive lock gate would hold that case.
+    it.each([LockedLambdaReason.UNLOCKED, 'SNAPSHOT' as LockedLambdaReason])(
+        'lambdaHandler runs authorized reindex shortcut with metrics lock %s', async (lockLambdas) => {
         const { handlesRepo, scannerModule, store } = setup({ whitelistedApiKeys: 'allowed-a,allowed-b' });
         handlesRepo.getMetrics.mockReturnValue({
-            lockLambdas: LockedLambdaReason.UNLOCKED,
+            lockLambdas,
             indexSchemaVersion: 1,
             currentBlockHash: 'start_hash',
             currentSlot: 100
@@ -1912,7 +2107,36 @@ describe('Scanner lambda unit tests', () => {
             })
         );
         expect(store.repopulateIndexesFromUTxOs).toHaveBeenCalledTimes(1);
+        expect(handlesRepo.setMetrics.mock.calls.map(([metrics]) => metrics.lockLambdas).filter(Boolean)).toEqual([LockedLambdaReason.REINDEX]);
+        expect(handlesRepo.setMetrics).toHaveBeenLastCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
         expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
+    });
+
+    // Characterization of a separate entry point: sideload's scanner lease does not
+    // check snapshot's metrics lock. An exclusive shared fence would hold that case.
+    it.each(['unlocked', 'snapshot', 'scanner-lease-held'])(
+        'characterizes forced sideload reindex with %s', async state => {
+        const { handlesRepo, scannerModule, store } = setup();
+        handlesRepo.getMetrics.mockReturnValue({
+            lockLambdas: state === 'snapshot' ? 'SNAPSHOT' : LockedLambdaReason.UNLOCKED,
+            indexSchemaVersion: 1,
+            utxoSchemaVersion: 1,
+            currentBlockHash: 'start_hash',
+            currentSlot: 100
+        });
+        if (state === 'scanner-lease-held') scannerModule.Internal.acquireScannerLease('existing-owner');
+
+        if (state === 'scanner-lease-held') {
+            await expect(scannerModule.runSideload('reindex')).rejects.toThrow('Scanner lease is held');
+            expect(store.repopulateIndexesFromUTxOs).not.toHaveBeenCalled();
+            expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBe('existing-owner');
+        } else {
+            await expect(scannerModule.runSideload('reindex')).resolves.toMatchObject({ ranReindex: true, ranReimport: false });
+            expect(store.repopulateIndexesFromUTxOs).toHaveBeenCalledTimes(1);
+            expect(handlesRepo.setMetrics.mock.calls.map(([metrics]) => metrics.lockLambdas).filter(Boolean)).toEqual([LockedLambdaReason.REINDEX]);
+            expect(handlesRepo.setMetrics).toHaveBeenLastCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+            expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBeUndefined();
+        }
     });
 
     // Invariant: the function-url reindex shortcut must NOT run concurrently with a
@@ -2041,7 +2265,7 @@ describe('Scanner lambda unit tests', () => {
             if (path === 'tx_info' && body?.includes('tx_newer')) return null as never;
             return [] as never;
         });
-        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_newer', block_hash: 'block_newer', block_height: 1, absolute_slot: 101, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_newer', block_hash: 'block_newer', block_height: 1, valid_contract: true, absolute_slot: 101, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([
             { ...buildUtxo({ id: 'scan_newer#0', slot: 101, blockHash: 'block_newer', assetName: 'asset-a' }), handles: undefined }
         ] as never);
@@ -2123,7 +2347,7 @@ describe('Scanner lambda unit tests', () => {
         const originalRedisClientCall = store.redisClientCall.getMockImplementation();
         const setIntervalSpy = jest.spyOn(global, 'setInterval').mockImplementation((() => ({ unref: jest.fn() }) as any) as any);
         store.redisClientCall.mockImplementation((cmd: string, ...args: any[]) => {
-            if (cmd === 'get' && args[0] === getApiScannerLeaseKey()) {
+            if (cmd === 'customCommand' && args[0]?.[3] === getApiScannerLeaseKey() && String(args[0][1]).includes('DEL')) {
                 throw new Error('release failed');
             }
             return originalRedisClientCall?.(cmd, ...args);
@@ -2135,6 +2359,7 @@ describe('Scanner lambda unit tests', () => {
                 statusCode: 200,
                 body: ''
             });
+            expect(store.redisClientCall).toHaveBeenCalledWith('customCommand', ['EVAL', expect.stringContaining('DEL'), '1', getApiScannerLeaseKey(), expect.any(String)]);
         } finally {
             setIntervalSpy.mockRestore();
         }
@@ -2174,6 +2399,7 @@ describe('Scanner lambda unit tests', () => {
                 return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({
                     tx_hash: txHash,
                     block_hash: 'block_a',
+                    valid_contract: true,
                     inputs: []
                 })) as never;
             }
@@ -2211,7 +2437,7 @@ describe('Scanner lambda unit tests', () => {
             }
             return [] as never;
         });
-        const fallbackTxInfo = { tx_hash: 'tx_a', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] };
+        const fallbackTxInfo = { tx_hash: 'tx_a', block_hash: 'block_a', block_height: 1, valid_contract: true, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] };
         mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue(fallbackTxInfo as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
 
@@ -2224,6 +2450,35 @@ describe('Scanner lambda unit tests', () => {
         } finally {
             logSpy.mockRestore();
             warnSpy.mockRestore();
+        }
+    });
+
+    it('holds a block with unproved fallback effects and warns without an error alert', async () => {
+        // Invariant: unproved Blockfrost effects do not advance this block or emit an ERROR alert.
+        // Replacing the proof-error handling with the generic catch throws and emits scannerLambda.error.
+        const { handlesRepo, store, scannerModule } = setup();
+        handlesRepo.getMetrics.mockReturnValue({ currentBlockHash: 'start_hash', lockLambdas: LockedLambdaReason.UNLOCKED });
+        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_a', slot: 100, confirmations: 5 }] as never);
+        mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
+            if (path === 'block_txs') return [{ tx_hash: 'tx_a' }] as never;
+            if (path === 'tx_info') throw new Error('Koios unavailable');
+            return [] as never;
+        });
+        mockedHelpers.fetchBlockfrostTxInfo.mockRejectedValue(new scannerModule.ProviderSourceProofError('unproved fallback effects'));
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            await expect(scannerModule.Internal.scan()).resolves.toBe(false);
+            expect(store.recordScannedBlock).not.toHaveBeenCalledWith(100, 'block_a');
+            expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'block_a' }));
+            const logs = JSON.stringify([...logSpy.mock.calls, ...warnSpy.mock.calls, ...errorSpy.mock.calls]);
+            expect(logs).toContain('scannerLambda.providerSourceProofUnavailable');
+            expect(logs).not.toContain('scannerLambda.error');
+        } finally {
+            logSpy.mockRestore();
+            warnSpy.mockRestore();
+            errorSpy.mockRestore();
         }
     });
 
@@ -2255,6 +2510,7 @@ describe('Scanner lambda unit tests', () => {
                         tx_hash,
                         block_hash: 'block_a',
                         block_height: 1,
+                        valid_contract: true,
                         absolute_slot: 100,
                         inputs: [],
                         outputs: [],
@@ -2266,7 +2522,7 @@ describe('Scanner lambda unit tests', () => {
             return [] as never;
         });
 
-        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_dropped', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_dropped', block_hash: 'block_a', block_height: 1, valid_contract: true, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
 
         const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -2295,7 +2551,7 @@ describe('Scanner lambda unit tests', () => {
             mockedHelpers.fetchPaginatedResults.mockImplementation(async (endpoint: string) =>
                 (endpoint.includes('blocks/start_hash/next') ? [{ hash: 'block_k', slot: 100, confirmations: 5, tx_count: 2 }] : []) as never);
             mockedHelpers.fetchKoios.mockImplementation(async (path: string, _m?: string, body?: string) => {
-                if (path === 'tx_info') return (JSON.parse(body ?? '{}')._tx_hashes ?? []).map((tx_hash: string) => ({ tx_hash, block_hash: 'block_k', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] })) as never;
+                if (path === 'tx_info') return (JSON.parse(body ?? '{}')._tx_hashes ?? []).map((tx_hash: string) => ({ tx_hash, block_hash: 'block_k', block_height: 1, valid_contract: true, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] })) as never;
                 return [] as never;
             });
             mockedHelpers.fetchBlockfrostTxHashes.mockResolvedValue(blockfrostRows as never);
@@ -2375,7 +2631,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 await onTxInfo?.(body ?? '');
-                return JSON.parse(body ?? '{}')._tx_hashes.map((h: string) => ({ tx_hash: h, block_hash: h.split('_tx')[0], inputs: [], outputs: [], assets_minted: [] })) as never;
+                return JSON.parse(body ?? '{}')._tx_hashes.map((h: string) => ({ tx_hash: h, block_hash: h.split('_tx')[0], valid_contract: true, inputs: [], outputs: [], assets_minted: [] })) as never;
             }
             return [] as never;
         });
@@ -2588,6 +2844,664 @@ describe('Scanner lambda unit tests', () => {
 
     // ===== Demeter UTxORPC integration =====
     describe('Demeter UTxORPC integration', () => {
+        it.each(['deep-gap', 'short-gap', 'rollback-invalid-window'])('lambdaHandler selects the expected Preview provider boundary for %s', async scenario => {
+            // Invariant: the actual handler's chosen branch determines which provider requests are dispatched.
+            // Routing deep catchup to WatchTx, short catchup to provider blocks, or fetching before an invalid rollback window fails these assertions.
+            const { handlesRepo, scannerModule, store } = setup();
+            const calls: string[] = [];
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            const tip = scenario === 'short-gap' ? 170 : 5000;
+            mockedHelpers.blockfrostApiCall.mockImplementation(async (endpoint: string) => {
+                calls.push(`rest:${endpoint}`);
+                if (endpoint === 'blocks/latest') return { ok: true, status: 200, json: async () => ({ hash: 'tip_hash', slot: tip, height: 5000 }) } as never;
+                if (endpoint === 'blocks/start_hash') return { ok: scenario !== 'rollback-invalid-window', status: scenario === 'rollback-invalid-window' ? 404 : 200, json: async () => ({}) } as never;
+                throw new Error(`Unexpected REST endpoint: ${endpoint}`);
+            });
+            mockedHelpers.fetchPaginatedResults.mockImplementation(async (endpoint: string) => {
+                calls.push(`listing:${endpoint}`);
+                if (scenario === 'deep-gap' && endpoint === 'blocks/start_hash/next') return [{ hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }] as never;
+                if (scenario === 'rollback-invalid-window' && endpoint.startsWith('blocks/')) return [{ hash: 'wrong_tip', previous_block: 'wrong_parent', slot: 140, height: 1 }] as never;
+                throw new Error(`Unexpected block listing: ${endpoint}`);
+            });
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                calls.push(`koios:${path}`);
+                if (scenario === 'deep-gap' && path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (scenario === 'deep-gap' && path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: 'next_block', absolute_slot: 140, tx_block_index: 0, valid_contract: true, inputs: [], outputs: [], assets_minted: [] }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            mockedDemeter.scanDemeterBlocks.mockResolvedValue({ hash: 'tip_hash', slot: tip } as never);
+            if (scenario === 'rollback-invalid-window') {
+                await expect(scannerModule.lambdaHandler({} as any, {} as any)).rejects.toThrow();
+            } else {
+                await scannerModule.lambdaHandler({} as any, {} as any);
+            }
+            const urls = (global.fetch as jest.Mock).mock.calls.map(([url]) => new URL(String(url)));
+            if (scenario === 'deep-gap') {
+                expect(mockedDemeter.scanDemeterBlocks).not.toHaveBeenCalled();
+                expect(calls).toEqual(['rest:blocks/latest', 'rest:blocks/start_hash', 'listing:blocks/start_hash/next', 'rest:blocks/latest', 'koios:block_txs', 'koios:tx_info']);
+                expect(urls.map(url => `${url.host}${url.pathname}`)).toEqual(['preview.koios.rest/api/v1/block_txs', 'preview.koios.rest/api/v1/tx_info']);
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+                expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+            } else {
+                expect(urls).toEqual([]);
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+                if (scenario === 'short-gap') expect(mockedDemeter.scanDemeterBlocks).toHaveBeenCalled();
+                else expect(mockedDemeter.scanDemeterBlocks).not.toHaveBeenCalled();
+            }
+        });
+
+        it.each(['wrong-parent', 'wrong-detail-block', 'missing-index'])('lambdaHandler holds a contradictory Preview deep-gap chunk: %s', async scenario => {
+            // Invariant: contradictory ancestry or unproved transaction ordering cannot advance this chunk's cursor.
+            // Removing the relevant ancestry, association, or ordering check reaches the observable block write.
+            const { handlesRepo, scannerModule, store } = setup();
+            const calls: string[] = [];
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => {
+                calls.push(`rest:${endpoint}`);
+                if (endpoint === 'blocks/latest') return { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never;
+                if (endpoint === 'blocks/start_hash') return { ok: true, status: 200 } as never;
+                throw new Error(`Unexpected REST endpoint: ${endpoint}`);
+            });
+            mockedHelpers.fetchPaginatedResults.mockImplementation(async endpoint => {
+                calls.push(`listing:${endpoint}`);
+                if (endpoint !== 'blocks/start_hash/next') throw new Error(`Unexpected block listing: ${endpoint}`);
+                return [{ hash: 'next_block', previous_block: scenario === 'wrong-parent' ? 'other' : 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }] as never;
+            });
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                calls.push(`koios:${path}`);
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: scenario === 'wrong-detail-block' ? 'other' : 'next_block',
+                    absolute_slot: 140, tx_block_index: scenario === 'missing-index' ? undefined : 0,
+                    valid_contract: true, inputs: [], outputs: [], assets_minted: [] }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            const prefix = ['rest:blocks/latest', 'rest:blocks/start_hash', 'listing:blocks/start_hash/next'];
+            expect(calls).toEqual(scenario === 'wrong-parent' ? prefix : [...prefix, 'rest:blocks/latest', 'koios:block_txs', 'koios:tx_info']);
+            expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            expect(mockedDemeter.scanDemeterBlocks).not.toHaveBeenCalled();
+        });
+
+        it.each(['duplicate', 'distinct-index', 'unknown-validity'])('Preview deep-gap checks explicit successful-input contradictions across the fetched chunk: %s', async scenario => {
+            // Invariant: two explicitly successful transactions cannot consume the same outpoint in one fetched chunk.
+            // Removing the chunk check reaches the first block's observable mutation in the duplicate case.
+            const { handlesRepo, scannerModule, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 2, tx_count: 1 },
+                { hash: 'later_block', previous_block: 'next_block', slot: 160, confirmations: 1, tx_count: 1 }
+            ] as never);
+            const outpoint = 'a'.repeat(64);
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }, { block_hash: 'later_block', tx_hash: 'tx_second' }] as never;
+                if (path === 'tx_info') return [
+                    { tx_hash: 'tx_first', block_hash: 'next_block', absolute_slot: 140, tx_block_index: 0, valid_contract: true,
+                        inputs: [{ tx_hash: outpoint, tx_index: 0 }], outputs: [], assets_minted: [] },
+                    { tx_hash: 'tx_second', block_hash: 'later_block', absolute_slot: 160, tx_block_index: 0,
+                        valid_contract: scenario === 'unknown-validity' ? undefined : true,
+                        inputs: [{ tx_hash: outpoint, tx_index: scenario === 'distinct-index' ? 1 : 0 }], outputs: [], assets_minted: [] }
+                ] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            if (scenario === 'duplicate') {
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+            } else {
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(160, 'later_block');
+            }
+        });
+
+        it.each(['held', 'successor'])('characterizes an ownership change during provider fetch: %s', async scenario => {
+            // Unsafe behavior characterization: a modeled successor can own the lease before normal block calls.
+            // A future owner-fenced publisher must replace the successor-case attempted-write expectations with a hold.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }
+            ] as never);
+            let enter!: () => void;
+            let resume!: () => void;
+            const entered = new Promise<void>(resolve => { enter = resolve; });
+            const resumed = new Promise<void>(resolve => { resume = resolve; });
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') {
+                    enter();
+                    await resumed;
+                    return [{ tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1,
+                        absolute_slot: 140, tx_block_index: 0, valid_contract: true,
+                        inputs: [{ tx_hash: 'a'.repeat(64), tx_index: 0 }], assets_minted: [], metadata: {},
+                        outputs: [{ tx_hash: 'tx_first', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                            datum_hash: null, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }] }] as never;
+                }
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            const running = scannerModule.lambdaHandler({} as any, {} as any);
+            await entered;
+            const originalOwner = store.redisClientCall('get', getApiScannerLeaseKey());
+            expect(typeof originalOwner).toBe('string');
+            if (scenario === 'successor') store.redisClientCall('set', getApiScannerLeaseKey(), 'successor');
+            expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBe(scenario === 'successor' ? 'successor' : originalOwner);
+            resume();
+            await running;
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith(
+                [expect.objectContaining({ id: 'tx_first#0' })], expect.anything());
+            expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith([`${'a'.repeat(64)}#0`]);
+            expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+            expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+            if (scenario === 'successor') expect(store.redisClientCall('get', getApiScannerLeaseKey())).toBe('successor');
+        });
+
+        it.each(['complete', 'later-unindexed'])('characterizes ordered block prefix progress in a fetched chunk: %s', async scenario => {
+            // Invariant: a block with unproved transaction order is not applied; an earlier valid block may already advance.
+            // The complete second block is the control: it must apply its effects and advance the cursor.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 2, tx_count: 1 },
+                { hash: 'later_block', previous_block: 'next_block', slot: 160, confirmations: 1, tx_count: 1 }
+            ] as never);
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            const detail = (hash: string, block: string, slot: number, index: number | undefined, input: string, name: string) => ({
+                tx_hash: hash, block_hash: block, block_height: 1, absolute_slot: slot, tx_block_index: index, valid_contract: true,
+                inputs: [{ tx_hash: input.repeat(64), tx_index: 0 }], assets_minted: [], metadata: {},
+                outputs: [{ tx_hash: hash, tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                    datum_hash: null, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: `000643b0${name}`, quantity: '1' }] }]
+            });
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }, { block_hash: 'later_block', tx_hash: 'tx_second' }] as never;
+                if (path === 'tx_info') return [detail('tx_first', 'next_block', 140, 0, 'a', '616c696365'),
+                    detail('tx_second', 'later_block', 160, scenario === 'complete' ? 0 : undefined, 'b', '626f62')] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            const applied = scenario === 'complete' ? 2 : 1;
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledTimes(applied);
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes.mock.calls[0][0]).toEqual([expect.objectContaining({ id: 'tx_first#0' })]);
+            expect(handlesRepo.removeUTxOs.mock.calls).toEqual(scenario === 'complete'
+                ? [[['a'.repeat(64) + '#0']], [['b'.repeat(64) + '#0']]] : [[['a'.repeat(64) + '#0']]]);
+            expect(store.recordScannedBlock.mock.calls).toEqual(scenario === 'complete'
+                ? [[140, 'next_block'], [160, 'later_block']] : [[140, 'next_block']]);
+            expect(handlesRepo.setMetrics.mock.calls.filter(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics)
+                .map(([metrics]: [Record<string, unknown>]) => [metrics.currentBlockHash, metrics.currentSlot])).toEqual(scenario === 'complete'
+                ? [['next_block', 140], ['later_block', 160]] : [['next_block', 140]]);
+            if (scenario === 'complete') expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes.mock.calls[1][0]).toEqual([expect.objectContaining({ id: 'tx_second#0' })]);
+        });
+
+        it.each([true, false])('characterizes Preview provider-block normal effects with explicit validity %s', async validity => {
+            // Unsafe behavior characterization, not a desired contract: synthetic false validity currently reaches normal effects.
+            // A validity-aware admission that holds false must replace the false-case assertions with hold assertions.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }
+            ] as never);
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            const normalInput = 'a'.repeat(64);
+            const collateralInput = 'b'.repeat(64);
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1,
+                    absolute_slot: 140, tx_block_index: 0, valid_contract: validity,
+                    inputs: [{ tx_hash: normalInput, tx_index: 0 }], collateral_inputs: [{ tx_hash: collateralInput, tx_index: 1 }],
+                    outputs: [{ tx_hash: 'tx_first', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                        datum_hash: null, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }],
+                    assets_minted: [], metadata: {} }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith([`${normalInput}#0`]);
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith(
+                [expect.objectContaining({ id: 'tx_first#0' })], expect.anything());
+            expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+            expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+        });
+
+        it.each(['complete', 'chained', 'inline', 'empty-inline', 'unrelated', 'empty', 'short'])('Preview deep-gap requires all hash datums before publishing Handle outputs: %s', async scenario => {
+            // Invariant: unresolved or hash-mismatched Handle datum bytes cannot be indexed or advance the block.
+            // Returning an incomplete map without holding advances the cursor and indexes a datum-less Handle.
+            const { handlesRepo, pipelineResponses, scannerModule, store } = setup();
+            pipelineResponses.push([{ name: 'burned', amount: 1 }]);
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: scenario === 'chained' ? 2 : 1 }] as never);
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            const datum1 = '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec';
+            const datum2 = '8392f0c940435c06888f9bdb8c74a95dc69f156367d6a089cf008ae05caae01e';
+            const output = (index: number, datumHash: string) => ({ tx_hash: 'tx_first', tx_index: index,
+                value: '1000000', payment_addr: { bech32: knownAddress }, datum_hash: datumHash, inline_datum: null,
+                asset_list: [{ policy_id: policyId, asset_name: `000643b0${index === 0 ? '616c696365' : '626f62'}`, quantity: '1' }] });
+            const second = output(1, datum2);
+            // Empty inline bytes hold even with a matching lookup: dropping the hash guard
+            // would let the converter use that lookup and advance.
+            if (scenario === 'inline' || scenario === 'empty-inline') second.inline_datum = { bytes: scenario === 'inline' ? 'd87a80' : '' } as never;
+            if (scenario === 'unrelated') second.asset_list[0].policy_id = '0'.repeat(56);
+            const paths: string[] = [];
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                paths.push(path);
+                if (path === 'block_txs') return [
+                    { block_hash: 'next_block', tx_hash: 'tx_first' },
+                    ...(scenario === 'chained' ? [{ block_hash: 'next_block', tx_hash: 'tx_second' }] : [])
+                ] as never;
+                if (path === 'tx_info') {
+                    const first = { tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1, absolute_slot: 140,
+                        tx_block_index: 0, valid_contract: true, inputs: [{ tx_hash: 'spent', tx_index: 0 }],
+                        outputs: scenario === 'chained' ? [output(0, datum1)] : [output(0, datum1), second],
+                        assets_minted: [{ policy_id: policyId, asset_name: '000643b06275726e6564', quantity: '-1' }], metadata: {} };
+                    const successor = { ...first, tx_hash: 'tx_second', tx_block_index: 1,
+                        inputs: [{ tx_hash: 'tx_first', tx_index: 0 }], outputs: [{ ...second, tx_hash: 'tx_second' }], assets_minted: [] };
+                    return (scenario === 'chained' ? [first, successor] : [first]) as never;
+                }
+                if (path === 'datum_info') return (scenario === 'empty' ? [] : [
+                    { datum_hash: datum1, bytes: 'd87980' }, ...(['complete', 'chained', 'empty-inline'].includes(scenario) ? [{ datum_hash: datum2, bytes: 'd87a80' }] : [])
+                ]) as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            expect(paths).toEqual(['block_txs', 'tx_info', 'datum_info']);
+            if (['complete', 'chained', 'inline', 'unrelated'].includes(scenario)) {
+                const expected = scenario === 'chained' ? [expect.objectContaining({ id: 'tx_second#1', datum: 'd87a80' })]
+                    : [expect.objectContaining({ id: 'tx_first#0', datum: 'd87980' })];
+                if (scenario === 'complete' || scenario === 'inline') expected.push(expect.objectContaining({ id: 'tx_first#1', datum: 'd87a80' }));
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith(expect.arrayContaining(expected), expect.anything());
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes.mock.calls[0][0]).toHaveLength(['unrelated', 'chained'].includes(scenario) ? 1 : 2);
+                if (scenario === 'chained') expect(handlesRepo.addMintDataFromUTxOs).toHaveBeenCalledWith(expect.arrayContaining([
+                    expect.objectContaining({ id: 'tx_first#0', datum: 'd87980' }), expect.objectContaining({ id: 'tx_second#1', datum: 'd87a80' })
+                ]));
+                expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(scenario === 'chained' ? ['spent#0', 'tx_first#0'] : ['spent#0']);
+                expect(handlesRepo.removeHandle).toHaveBeenCalledWith(expect.objectContaining({ name: 'burned' }));
+                expect(store.recordHandleBurn).toHaveBeenCalledWith(140, 'next_block', 'burned');
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+                expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+            } else {
+                expect(handlesRepo.addMintDataFromUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.removeHandle).not.toHaveBeenCalled();
+                expect(store.recordHandleBurn).not.toHaveBeenCalled();
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+                if (scenario === 'empty') {
+                    // A repeated empty lookup stays held; a later complete lookup
+                    // lets the same cursor resume without fabricating datum bytes.
+                    await scannerModule.lambdaHandler({} as any, {} as any);
+                    expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                    expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                    expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+                    const previous = mockedHelpers.fetchKoios.getMockImplementation()!;
+                    mockedHelpers.fetchKoios.mockImplementation(async (path, ...args) => path === 'datum_info'
+                        ? [{ datum_hash: datum1, bytes: 'd87980' }, { datum_hash: datum2, bytes: 'd87a80' }] as never
+                        : previous(path, ...args));
+                    await scannerModule.lambdaHandler({} as any, {} as any);
+                    expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith(expect.arrayContaining([
+                        expect.objectContaining({ id: 'tx_first#0', datum: 'd87980' }),
+                        expect.objectContaining({ id: 'tx_first#1', datum: 'd87a80' })
+                    ]), expect.anything());
+                    expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+                    expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+                }
+            }
+        });
+
+        it.each(['matching', 'mismatched', 'inline-matching', 'inline-mismatched', 'uppercase', 'malformed', 'duplicate-bad-first', 'duplicate-good-first', 'duplicate-identical', 'duplicate-hexcase', 'duplicate-hashcase', 'duplicate-odd-conflict'])('Preview Handle datum bytes must match their supplied hash: %s', async scenario => {
+            // Invariant: conflicting nonempty preimages for one hash hold the affected chunk in either order.
+            // Identical bytes, including different hex letter case, remain accepted.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            const { datumHashMatches } = jest.requireActual<typeof import('./scannerDatumState')>('./scannerDatumState');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }] as never);
+            const lowerHash = '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec';
+            const hash = scenario === 'uppercase' ? lowerHash.toUpperCase() : lowerHash;
+            const matches = ['matching', 'inline-matching', 'uppercase', 'duplicate-identical', 'duplicate-hexcase'].includes(scenario);
+            const bytes = scenario === 'uppercase' ? 'D87980' : matches || scenario === 'duplicate-bad-first' ? 'd87980' : scenario === 'malformed' ? 'zz' : 'd87a80';
+            expect(datumHashMatches(hash, bytes)).toBe(matches || scenario === 'duplicate-bad-first');
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1,
+                    absolute_slot: 140, tx_block_index: 0, valid_contract: true, inputs: [], assets_minted: [], metadata: {},
+                    outputs: [{ tx_hash: 'tx_first', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                        datum_hash: hash, inline_datum: scenario.startsWith('inline-') ? { bytes } : null,
+                        asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }] }] as never;
+                if (path === 'datum_info') {
+                    if (scenario === 'duplicate-bad-first') return [{ datum_hash: hash, bytes: 'd87a80' }, { datum_hash: hash, bytes }] as never;
+                    if (scenario === 'duplicate-good-first') return [{ datum_hash: hash, bytes: 'd87980' }, { datum_hash: hash, bytes }] as never;
+                    if (scenario === 'duplicate-identical') return [{ datum_hash: hash, bytes }, { datum_hash: hash, bytes }] as never;
+                    if (scenario === 'duplicate-hexcase') return [{ datum_hash: hash, bytes: bytes.toUpperCase() }, { datum_hash: hash, bytes }] as never;
+                    if (scenario === 'duplicate-hashcase') return [{ datum_hash: hash.toUpperCase(), bytes: 'd87a80' }, { datum_hash: hash, bytes: 'd87980' }] as never;
+                    if (scenario === 'duplicate-odd-conflict') return [{ datum_hash: hash, bytes: 'a' }, { datum_hash: hash, bytes: 'A' }] as never;
+                    return [{ datum_hash: hash, bytes }] as never;
+                }
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            if (matches) {
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith(
+                    [expect.objectContaining({ id: 'tx_first#0', datum: bytes })], expect.anything());
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+                expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'next_block', currentSlot: 140 }));
+            } else {
+                expect(handlesRepo.addMintDataFromUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.removeHandle).not.toHaveBeenCalled();
+                expect(store.recordHandleBurn).not.toHaveBeenCalled();
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+                if (scenario.startsWith('duplicate-')) expect(mockedHelpers.fetchBlockfrostDatumCbor).not.toHaveBeenCalled();
+            }
+        });
+
+        it('retains a completed block prefix when conflicting datum rows hold a later chunk', async () => {
+            // Invariant: a contradiction holds its chunk, not already committed earlier chunks.
+            // Removing conflict detection would apply and record the final block too.
+            const { handlesRepo, scannerModule, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            const blocks = Array.from({ length: 31 }, (_, index) => ({ hash: `block_${index}`,
+                previous_block: index ? `block_${index - 1}` : 'start_hash', slot: 140 + index,
+                confirmations: 31 - index, tx_count: index === 30 ? 1 : 0 }));
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue(blocks as never);
+            const hash = '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec';
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            mockedHelpers.fetchKoios.mockImplementation(async (path, _method, body) => {
+                if (path === 'block_txs') return (JSON.parse(body ?? '{}')._block_hashes.includes('block_30')
+                    ? [{ block_hash: 'block_30', tx_hash: 'tx_last' }] : []) as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_last', block_hash: 'block_30', block_height: 31,
+                    absolute_slot: 170, tx_block_index: 0, valid_contract: true, inputs: [], assets_minted: [], metadata: {},
+                    outputs: [{ tx_hash: 'tx_last', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                        datum_hash: hash, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }] }] as never;
+                if (path === 'datum_info') return [{ datum_hash: hash, bytes: 'd87a80' }, { datum_hash: hash, bytes: 'd87980' }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            expect(store.recordScannedBlock.mock.calls).toEqual(blocks.slice(0, 30).map(block => [block.slot, block.hash]));
+            expect(handlesRepo.setMetrics.mock.calls.filter(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics)
+                .map(([metrics]: [Record<string, unknown>]) => [metrics.currentBlockHash, metrics.currentSlot]))
+                .toEqual(blocks.slice(0, 30).map(block => [block.hash, block.slot]));
+            expect(mockedHelpers.fetchBlockfrostDatumCbor).not.toHaveBeenCalled();
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledTimes(30);
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes.mock.calls.every(([utxos]: [Array<{ id: string }>]) =>
+                utxos.every(utxo => utxo.id !== 'tx_last#0'))).toBe(true);
+        });
+
+        it.each(['conflict', 'transport-only'])('prioritizes a later in-flight datum contradiction over a transport failure: %s', async scenario => {
+            // Invariant: a witnessed contradiction outranks a concurrent transport failure; transport-only still falls back.
+            // Keeping only the first error invokes Blockfrost fallback in the conflict case.
+            const { handlesRepo, scannerModule, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }] as never);
+            const outputs = Array.from({ length: 50 }, (_, index) => ({ tx_hash: 'tx_first', tx_index: index,
+                value: '1000000', payment_addr: { bech32: knownAddress }, datum_hash: (index + 1).toString(16).padStart(64, '0'),
+                inline_datum: null, asset_list: [] }));
+            let datumCalls = 0;
+            let markSecondStarted!: () => void;
+            const secondStarted = new Promise<void>(resolve => { markSecondStarted = resolve; });
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1,
+                    absolute_slot: 140, tx_block_index: 0, valid_contract: true, inputs: [], outputs, assets_minted: [], metadata: {} }] as never;
+                if (path === 'datum_info') {
+                    if (++datumCalls === 1) { await secondStarted; throw new Error('synthetic provider failure'); }
+                    markSecondStarted();
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                    return (scenario === 'conflict'
+                        ? [{ datum_hash: outputs[49].datum_hash, bytes: 'd87980' }, { datum_hash: outputs[49].datum_hash, bytes: 'd87a80' }]
+                        : [{ datum_hash: outputs[49].datum_hash, bytes: 'd87980' }]) as never;
+                }
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            expect(datumCalls).toBe(2);
+            if (scenario === 'conflict') {
+                expect(mockedHelpers.fetchBlockfrostDatumCbor).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+            } else {
+                expect(mockedHelpers.fetchBlockfrostDatumCbor).toHaveBeenCalledTimes(50);
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'next_block');
+            }
+        });
+
+        it.each(['matching', 'later-mismatch', 'lookup-case', 'hash-field'])('Preview datum admission checks the fetched two-block chunk before applying it: %s', async scenario => {
+            // Invariant: a bad or unresolved later Handle datum holds earlier effects in the same fetched chunk.
+            // Moving the datum checks inside the block loop would let the first block's repository and cursor calls through.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 2, tx_count: 1 },
+                { hash: 'later_block', previous_block: 'next_block', slot: 160, confirmations: 1, tx_count: 1 }
+            ] as never);
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            const hash1 = '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec';
+            const hash2 = '8392f0c940435c06888f9bdb8c74a95dc69f156367d6a089cf008ae05caae01e';
+            const detail = (id: string, block: string, slot: number, hash: string) => ({ tx_hash: id, block_hash: block,
+                block_height: 1, absolute_slot: slot, tx_block_index: 0, valid_contract: true, inputs: [], assets_minted: [], metadata: {},
+                outputs: [{ tx_hash: id, tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                    datum_hash: hash, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }] });
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }, { block_hash: 'later_block', tx_hash: 'tx_second' }] as never;
+                if (path === 'tx_info') return [detail('tx_first', 'next_block', 140, hash1), detail('tx_second', 'later_block', 160, hash2)] as never;
+                if (path === 'datum_info') return [{ datum_hash: hash1, bytes: 'd87980' }, scenario === 'hash-field'
+                    ? { hash: hash2, bytes: 'd87a80' }
+                    : { datum_hash: scenario === 'lookup-case' ? hash2.toUpperCase() : hash2,
+                        bytes: scenario === 'later-mismatch' ? 'd87980' : 'd87a80' }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            await scannerModule.lambdaHandler({} as any, {} as any);
+            if (scenario === 'matching') {
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith([expect.objectContaining({ id: 'tx_first#0', datum: 'd87980' })], expect.anything());
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith([expect.objectContaining({ id: 'tx_second#0', datum: 'd87a80' })], expect.anything());
+                expect(store.recordScannedBlock.mock.calls).toEqual([[140, 'next_block'], [160, 'later_block']]);
+                expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'later_block', currentSlot: 160 }));
+            } else {
+                expect(handlesRepo.addMintDataFromUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.removeHandle).not.toHaveBeenCalled();
+                expect(store.recordHandleBurn).not.toHaveBeenCalled();
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+            }
+        });
+
+        it.each(['complete', 'cursor-write-fails', 'ledger-write-fails'])('characterizes Preview publication when a write fails: %s', async scenario => {
+            // Unsafe behavior characterization: output, cursor and ledger can diverge at the fake persistence boundary.
+            // A real atomic publisher must replace the failure assertions with a coherent image and cursor.
+            const { handlesRepo, scannerModule, store } = setup();
+            const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+            mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === 'blocks/latest'
+                ? { ok: true, json: async () => ({ hash: 'tip_hash', slot: 5000, height: 5000 }) } as never
+                : { ok: true, status: 200 } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                { hash: 'next_block', previous_block: 'start_hash', slot: 140, confirmations: 1, tx_count: 1 }
+            ] as never);
+            const policyId = Object.keys(HANDLE_POLICIES.preview)[0];
+            mockedHelpers.fetchKoios.mockImplementation(async path => {
+                if (path === 'block_txs') return [{ block_hash: 'next_block', tx_hash: 'tx_first' }] as never;
+                if (path === 'tx_info') return [{ tx_hash: 'tx_first', block_hash: 'next_block', block_height: 1,
+                    absolute_slot: 140, tx_block_index: 0, valid_contract: true, inputs: [], assets_minted: [], metadata: {},
+                    outputs: [{ tx_hash: 'tx_first', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                        datum_hash: null, inline_datum: null, asset_list: [{ policy_id: policyId, asset_name: '000643b0616c696365', quantity: '1' }] }] }] as never;
+                throw new Error(`Unexpected Koios endpoint: ${path}`);
+            });
+            const visible = { outputIds: [] as string[], cursor: 'start_hash', ledger: [] as string[] };
+            handlesRepo.addUTxOsWithMintDataAndUpdateIndexes.mockImplementation((utxos: { id: string }[]) => {
+                visible.outputIds.push(...utxos.map(utxo => utxo.id));
+            });
+            handlesRepo.setMetrics.mockImplementation((metrics: { currentBlockHash?: string }) => {
+                if (!metrics.currentBlockHash) return;
+                if (scenario === 'cursor-write-fails') throw new Error('synthetic cursor write failure');
+                visible.cursor = metrics.currentBlockHash;
+            });
+            store.recordScannedBlock.mockImplementation((_slot: number, hash: string) => {
+                if (scenario === 'ledger-write-fails') throw new Error('synthetic ledger write failure');
+                visible.ledger.push(hash);
+            });
+            if (scenario === 'cursor-write-fails') {
+                await expect(scannerModule.lambdaHandler({} as any, {} as any)).rejects.toThrow('synthetic cursor write failure');
+                expect(visible).toEqual({ outputIds: ['tx_first#0'], cursor: 'start_hash', ledger: [] });
+            } else if (scenario === 'ledger-write-fails') {
+                await expect(scannerModule.lambdaHandler({} as any, {} as any)).rejects.toThrow('synthetic ledger write failure');
+                expect(visible).toEqual({ outputIds: ['tx_first#0'], cursor: 'next_block', ledger: [] });
+            } else {
+                await scannerModule.lambdaHandler({} as any, {} as any);
+                expect(visible).toEqual({ outputIds: ['tx_first#0'], cursor: 'next_block', ledger: ['next_block'] });
+            }
+        });
+
+        it.each(['empty-tip', 'empty-asset', 'failed-parent-collateral', 'missing-validity', 'unresolved-datum', 'mismatched-datum', 'inline-mismatch', 'inline-empty', 'matching-datum', 'inline-matching', 'duplicate-bad-first', 'duplicate-good-first', 'duplicate-identical', 'prior-match', 'prior-conflict', 'window-conflict'])('lambdaHandler checks Preview rewind at hosted provider boundary: %s', async scenario => {
+            // These scenarios characterize which source contradictions currently stop rewind before selected repair calls.
+            // An older-parent conflict is not currently checked; removing an existing check changes the asserted requests or repair calls.
+            const { handlesRepo, pipelineResponses, scannerModule, store } = setup();
+            const previousToken = process.env.KOIOS_API_BEARER_TOKEN;
+            process.env.KOIOS_API_BEARER_TOKEN = 'fixture-only-token';
+            try {
+                const start = 'a'.repeat(64), head = 'b'.repeat(64), tip = 'c'.repeat(64);
+                handlesRepo.getMetrics.mockReturnValue({ currentSlot: 130, currentBlockHash: start, utxoSchemaVersion: 1,
+                    indexSchemaVersion: 1, lastMaxRollbackCheck: Date.now(), lockLambdas: LockedLambdaReason.UNLOCKED });
+                mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+                mockedHelpers.blockfrostApiCall.mockImplementation(async endpoint => endpoint === `blocks/${start}`
+                    ? { ok: false, status: 404 } as never
+                    : { ok: true, status: 200, json: async () => ({ hash: tip, slot: 5000, height: 5000 }) } as never);
+                mockedHelpers.fetchPaginatedResults.mockResolvedValue([
+                    { hash: head, previous_block: 'd'.repeat(64), slot: 120, height: 4999 },
+                    { hash: tip, previous_block: head, slot: 5000, height: 5000 }
+                ] as never);
+                store.getValuesFromOrderedSet.mockReturnValue(['orphan#0']);
+                store.getScannedBlockHashesInRange.mockReturnValue(new Set([head]));
+                pipelineResponses.push([buildUtxo({ id: 'orphan#0', slot: 130, blockHash: start, assetName: '616c696365' })], []);
+                const requests: string[] = [];
+                const parent = 'e'.repeat(64), datum = '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec';
+                const priorParent = scenario.startsWith('prior-');
+                const parentHeight = priorParent ? 4998 : 4999;
+                const parentSlot = priorParent ? 110 : 120;
+                const parentBlock = scenario === 'prior-match' ? 'd'.repeat(64)
+                    : ['prior-conflict', 'window-conflict'].includes(scenario) ? 'f'.repeat(64) : head;
+                const actualHelpers = jest.requireActual<typeof helpers>('../utils/helpers');
+                mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation(actualHelpers.buildUTxOsFromKoiosTxs);
+                mockedGetHandleNameFromAssetName.mockImplementation(jest.requireActual<typeof import('../services/ogmios/utils')>('../services/ogmios/utils').getHandleNameFromAssetName);
+                Object.assign(handlesRepo, { buildMintDataFromUTxOs: jest.fn().mockReturnValue(new Map([['alice', [{ txHash: parent, created_slot: 120, metadata: {} }]]])),
+                    removeHandleProjection: jest.fn() });
+                Object.assign(store, { rewindScannedBlocks: jest.fn(), addValueToIndexedSet: jest.fn() });
+                pipelineResponses.push([new Set()], [new Set()]);
+                let ownerAsset: { policy_id: string; asset_name: string; quantity: string } | undefined;
+                global.fetch = jest.fn(async (input, init) => {
+                    const url = new URL(String(input));
+                    requests.push(`${url.host}${url.pathname}`);
+                    if (url.host !== 'preview.koios.rest') throw new Error('Unexpected test host');
+                    let rows: any[];
+                    if (url.pathname === '/api/v1/tip') rows = scenario === 'empty-tip' ? [] : [{ hash: tip, abs_slot: 5000, block_no: 5000 }];
+                    else if (url.pathname === '/api/v1/asset_utxos') {
+                        if (scenario === 'empty-asset' || ownerAsset) rows = [];
+                        else {
+                            const [[policy_id, asset_name]] = JSON.parse(String(init?.body))._asset_list;
+                            ownerAsset = { policy_id, asset_name, quantity: '1' };
+                            rows = [{ tx_hash: parent, tx_index: 0, block_height: parentHeight, address: knownAddress, value: '1000000', is_spent: false, asset_list: [ownerAsset] }];
+                        }
+                    } else if (url.pathname === '/api/v1/tx_info') {
+                        const tx: Record<string, unknown> = { tx_hash: parent, block_hash: parentBlock, block_height: parentHeight, absolute_slot: parentSlot,
+                            valid_contract: scenario !== 'failed-parent-collateral',
+                            inputs: scenario === 'failed-parent-collateral' ? [{ tx_hash: '1'.repeat(64), tx_index: 0 }] : [],
+                            reference_inputs: [], assets_minted: [], metadata: {},
+                            outputs: [{ tx_hash: parent, tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress },
+                                asset_list: [ownerAsset], datum_hash: datum, inline_datum: scenario.startsWith('inline-')
+                                    ? { bytes: scenario === 'inline-matching' ? 'd87980' : scenario === 'inline-empty' ? '' : 'd87a80' } : null }] };
+                        if (scenario === 'missing-validity') delete tx.valid_contract;
+                        rows = [tx];
+                    } else if (url.pathname === '/api/v1/datum_info') {
+                        if (scenario === 'unresolved-datum') rows = [];
+                        else if (scenario === 'duplicate-bad-first') rows = [{ datum_hash: datum, bytes: 'd87a80' }, { datum_hash: datum, bytes: 'd87980' }];
+                        else if (scenario === 'duplicate-good-first') rows = [{ datum_hash: datum, bytes: 'd87980' }, { datum_hash: datum, bytes: 'd87a80' }];
+                        else if (scenario === 'duplicate-identical') rows = [{ datum_hash: datum, bytes: 'd87980' }, { datum_hash: datum, bytes: 'd87980' }];
+                        else rows = [{ datum_hash: datum, bytes: ['matching-datum', 'inline-empty', 'prior-match', 'prior-conflict'].includes(scenario) ? 'd87980' : 'd87a80' }];
+                    }
+                    else throw new Error('Unexpected test endpoint');
+                    return new Response(JSON.stringify(rows), { status: 200, headers: { 'content-range': rows.length ? `0-${rows.length - 1}/${rows.length}` : '*/0' } });
+                });
+                // The prior-parent cases characterize today's conditional gap using synthetic provider rows,
+                // not a feasible or authenticated history; both currently reach mocked repair.
+                const matches = ['matching-datum', 'inline-matching', 'duplicate-identical', 'prior-match', 'prior-conflict'].includes(scenario);
+                const expected = scenario === 'empty-tip' ? 'Koios and canonical tip differ'
+                    : scenario === 'empty-asset' ? 'current absence does not prove predecessor absence'
+                    : scenario === 'unresolved-datum' ? 'did not resolve'
+                    : ['mismatched-datum', 'inline-mismatch', 'inline-empty'].includes(scenario) ? 'datum bytes do not match'
+                    : ['duplicate-bad-first', 'duplicate-good-first'].includes(scenario) ? 'conflicting datum bytes'
+                    : 'output did not match an applied canonical parent';
+                if (matches) await scannerModule.lambdaHandler({} as any, {} as any);
+                else await expect(scannerModule.lambdaHandler({} as any, {} as any)).rejects.toThrow(expected);
+                expect(requests[0]).toBe('preview.koios.rest/api/v1/tip');
+                expect(requests.includes('preview.koios.rest/api/v1/asset_utxos')).toBe(scenario !== 'empty-tip');
+                expect(requests.includes('preview.koios.rest/api/v1/tx_info')).toBe(!['empty-tip', 'empty-asset'].includes(scenario));
+                expect(requests.includes('preview.koios.rest/api/v1/datum_info')).toBe(['unresolved-datum', 'mismatched-datum', 'matching-datum', 'inline-empty', 'duplicate-bad-first', 'duplicate-good-first', 'duplicate-identical', 'prior-match', 'prior-conflict'].includes(scenario));
+                if (matches) {
+                    expect(handlesRepo.removeUTxO).toHaveBeenCalledWith('orphan#0');
+                    expect(handlesRepo.addUTxO).toHaveBeenCalledWith(expect.objectContaining({ id: `${parent}#0`, slot: parentSlot, datum: 'd87980' }));
+                    expect(handlesRepo.setMetrics).toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: head, currentSlot: 120 }));
+                    return;
+                }
+                expect((handlesRepo as any).removeHandleProjection).not.toHaveBeenCalled();
+                expect((store as any).addValueToIndexedSet).not.toHaveBeenCalled();
+                expect((store as any).rewindScannedBlocks).not.toHaveBeenCalled();
+                expect(handlesRepo.removeUTxO).not.toHaveBeenCalled();
+                expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxO).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+                expect(handlesRepo.setMetrics.mock.calls.some(([metrics]: [Record<string, unknown>]) => 'currentBlockHash' in metrics || 'currentSlot' in metrics)).toBe(false);
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            } finally {
+                if (previousToken === undefined) delete process.env.KOIOS_API_BEARER_TOKEN;
+                else process.env.KOIOS_API_BEARER_TOKEN = previousToken;
+            }
+        });
+
         it('applies a complete block and detects a pure burn directly from transaction mint data', async () => {
             // Invariant: the selected Demeter path updates outputs, spent inputs, burns, metrics, and scanned-block history in one ordered block commit.
             // Failure caught: deriving burns only from tracked outputs would miss this pure burn because the burned asset has no output.
@@ -2598,6 +3512,7 @@ describe('Scanner lambda unit tests', () => {
             pipelineResponses.push([burnedHandle]);
             mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([builtUtxo] as never);
             mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, status: 200, json: async () => ({ slot: 170, hash: 'demeter_tip', height: 99 }) } as never);
             mockedDemeter.scanDemeterBlocks.mockImplementationOnce(async (start, policies, _timeout, onBlock) => {
                 expect(start).toEqual({ slot: 130, hash: 'start_hash' });
                 expect(policies).toContain(trackedPolicy);
@@ -2622,6 +3537,8 @@ describe('Scanner lambda unit tests', () => {
 
             expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
             expect(handlesRepo.removeHandle).toHaveBeenCalledWith(burnedHandle);
+            expect(store.getHashFromIndex).toHaveBeenCalledWith(IndexNames.HANDLE, 'burned-handle');
+            expect(store.recordHandleBurn).toHaveBeenCalledWith(150, 'demeter_block', 'burned-handle');
             expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith([builtUtxo], expect.anything());
             expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['spent_tx#4']);
             expect(handlesRepo.setMetrics).toHaveBeenCalledWith({
@@ -2631,6 +3548,28 @@ describe('Scanner lambda unit tests', () => {
                 lastSlot: 170
             });
             expect(store.recordScannedBlock).toHaveBeenCalledWith(150, 'demeter_block');
+        });
+
+        it('refuses a reversed same-block transaction chain before publishing any block effects', async () => {
+            // Invariant: a dependent transaction cannot be applied before its same-block input exists.
+            // Negative control: removing the dependency check reaches the mock index and cursor writes below.
+            const { handlesRepo, scannerModule, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, status: 200, json: async () => ({ slot: 170, hash: 'demeter_tip', height: 99 }) } as never);
+            mockedDemeter.scanDemeterBlocks.mockImplementationOnce(async (_start, _policies, _timeout, onBlock) => {
+                const common = { block_hash: 'demeter_block', block_height: 99, absolute_slot: 150, reference_inputs: [], outputs: [], assets_minted: [], metadata: {} };
+                await onBlock({ ref: { slot: 150, hash: 'demeter_block', height: 99 }, transactions: [
+                    { ...common, tx_hash: 'second', inputs: [{ tx_hash: 'first', tx_index: 0 }] },
+                    { ...common, tx_hash: 'first', inputs: [] }
+                ] }, { slot: 170, hash: 'demeter_tip' });
+                return { slot: 170, hash: 'demeter_tip' };
+            });
+            await expect(scannerModule.Internal.scan()).rejects.toThrow('dependency is out of order');
+            expect(handlesRepo.addMintDataFromUTxOs).not.toHaveBeenCalled();
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+            expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'demeter_block' }));
         });
 
         it('rewinds an orphaned resume point to the canonical predecessor across a deep gap', async () => {
@@ -2679,6 +3618,60 @@ describe('Scanner lambda unit tests', () => {
             expect(mockedHelpers.fetchPaginatedResults).toHaveBeenCalledWith('blocks/start_hash/next', expect.any(Number), { minIntervalMs: 0, beforeStart: expect.any(Function) });
         });
 
+        it.each([
+            ['regressed slot', [{ hash: 'b', slot: 129, previous_block: 'start_hash', confirmations: 2 }]],
+            ['repeated hash', [{ hash: 'b', slot: 140, previous_block: 'start_hash', confirmations: 2 }, { hash: 'b', slot: 150, previous_block: 'b', confirmations: 1 }]],
+            ['unsafe slot', [{ hash: 'b', slot: Number.MAX_SAFE_INTEGER + 1, previous_block: 'start_hash', confirmations: 2 }]]
+        ])('rejects a catchup successor with %s before fetching or applying transactions', async (_label, blocks) => {
+            // Invariant: catchup never advances over a repeated identity or non-increasing/imprecise slot.
+            // Removing the corresponding continuity check reaches transaction fetching and block writes.
+            const { scannerModule, handlesRepo, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async (endpoint: string) => endpoint === 'blocks/latest'
+                ? { ok: true, status: 200, json: async () => ({ slot: 300000, height: 60000, hash: 'tip' }) } as never
+                : { ok: true, status: 200, json: async () => ({ slot: 130, height: 50000, hash: 'start_hash' }) } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue(blocks as never);
+            await expect(scannerModule.Internal.scan()).resolves.toBe(false);
+            expect(mockedHelpers.fetchKoios).not.toHaveBeenCalled();
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'b' }));
+        });
+
+        it.each([
+            ['complete indexed details', 0, 1, true],
+            ['duplicate indexes', 0, 0, false],
+            ['missing index', 0, undefined, false]
+        ])('admits only %s to the catchup effect path', async (_label, firstIndex, secondIndex, admitted) => {
+            // Invariant: complete block membership and unique chain indexes precede catchup effects.
+            // Removing sorting or index validation reverses the admitted inputs or publishes an invalid block.
+            const { scannerModule, handlesRepo, store } = setup();
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async (endpoint: string) => endpoint === 'blocks/latest'
+                ? { ok: true, status: 200, json: async () => ({ slot: 300000, height: 60000, hash: 'tip' }) } as never
+                : { ok: true, status: 200, json: async () => ({ slot: 130, height: 50000, hash: 'start_hash' }) } as never);
+            mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'b', slot: 140, previous_block: 'start_hash', confirmations: 1, tx_count: 2 }] as never);
+            const common = { block_hash: 'b', block_height: 1, valid_contract: true, absolute_slot: 140, reference_inputs: [], outputs: [], assets_minted: [], metadata: {} };
+            mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
+                if (path === 'block_txs') return [{ block_hash: 'b', tx_hash: 'first' }, { block_hash: 'b', tx_hash: 'second' }] as never;
+                if (path === 'tx_info') return [
+                    { ...common, tx_hash: 'second', tx_block_index: secondIndex, inputs: [{ tx_hash: 'first', tx_index: 0 }] },
+                    { ...common, tx_hash: 'first', tx_block_index: firstIndex, inputs: [] }
+                ] as never;
+                return [] as never;
+            });
+            const result = await scannerModule.Internal.scan();
+            if (admitted) {
+                const calls = mockedHelpers.buildUTxOsFromKoiosTxs.mock.calls;
+                expect(calls.at(-1)?.[0].map((item: KoiosTxInfo) => item.tx_hash)).toEqual(['first', 'second']);
+                expect(store.recordScannedBlock).toHaveBeenCalledWith(140, 'b');
+            } else {
+                expect(result).toBe(false);
+                expect(store.recordScannedBlock).not.toHaveBeenCalled();
+                expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            }
+        });
+
         it('keeps a near-tip cursor on Demeter', async () => {
             // Failure caught: routing every Demeter scan to the slower provider block scan.
             const { scannerModule } = setup();
@@ -2690,6 +3683,28 @@ describe('Scanner lambda unit tests', () => {
 
             expect(mockedDemeter.scanDemeterBlocks).toHaveBeenCalledTimes(1);
             expect(mockedHelpers.fetchPaginatedResults).not.toHaveBeenCalled();
+        });
+
+        it('does not write or probe for rollback when filtered source proof is unavailable', async () => {
+            // Invariant: unproven filtered input holds the current projection and does not trigger canonical recovery.
+            // Removing the proof-error bypass causes an additional blocks/start_hash provider request.
+            const { handlesRepo, scannerModule, store } = setup();
+            const error = new mockedDemeter.DemeterSourceProofError();
+            const pendingKey = getApiMptRebuildPendingKey();
+            store.redisClientCall('set', pendingKey, '1');
+            mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedDemeter.scanDemeterBlocks.mockRejectedValueOnce(error);
+            mockedHelpers.blockfrostApiCall.mockImplementation(async () => ({ ok: true, status: 200, json: async () => ({ slot: 400, height: 5000, hash: 'tip_hash' }) }) as never);
+            await expect(scannerModule.Internal.scan()).resolves.toBe(false);
+            // The hold does not abandon an existing root-rebuild obligation or the scan lock.
+            expect(store.setMptRootHash).toHaveBeenCalledTimes(1);
+            expect(store.redisClientCall('get', pendingKey)).toBeUndefined();
+            expect(handlesRepo.setMetrics).toHaveBeenCalledWith({ lockLambdas: LockedLambdaReason.UNLOCKED });
+            expect(mockedHelpers.blockfrostApiCall).not.toHaveBeenCalledWith('blocks/start_hash', expect.anything());
+            expect(store.recordScannedBlock).not.toHaveBeenCalled();
+            expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+            expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+            expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: expect.not.stringMatching(/^start_hash$/) }));
         });
 
         it('does not treat a stream error on a canonical resume point as a rollback', async () => {

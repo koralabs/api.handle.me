@@ -11,7 +11,7 @@ import { getHandleNameFromAssetName } from '../../services/ogmios/utils';
 import { canonicalJsonStringify } from '../../utils/helpers';
 import { getSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { validateSnapshot } from '../../utils/verifiedSnapshot';
-import { getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey, getApiStagingScanPattern, getApiStagingTag, withSnapshotStage } from './keys';
+import { getApiCacheTag, getApiHandleBurnsKey, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey, getApiScannerLeaseKey, getApiStagingTag, withSnapshotStage } from './keys';
 
 // const glideClient = await GlideClient.createClient({
 //       addresses: [{ host: 'https://localhost', port: 6379 }],
@@ -25,7 +25,8 @@ export class RedisHandlesStore implements IApiStore {
     private static _worker: any;
     private static _id = 0;
     private snapshotFence?: { key: string; owner: string; scannerKey: string; scannerOwner: string; ownsScannerLease: boolean };
-    private static _pipeline: [string, any[]][] | undefined = undefined;
+    protected static _pipeline: [string, any[]][] | undefined = undefined;
+    protected static _projectionPipelineDepth = 0;
     // Per-active-pipeline count of HOLDER SREMs queued (keyed by holder). scard is
     // pipeline-safe but reflects PRE-batch cardinality — it cannot see sibling SREMs queued
     // earlier in the same pipeline. The reverse-list DEL guard subtracts these pending
@@ -60,7 +61,8 @@ export class RedisHandlesStore implements IApiStore {
      * response of pipeline() to find your desired results.
      * If it feels like your code "isn't running" or "isn't returning anything", this is probably why.
      */
-    public pipeline(commands: CallableFunction) {
+    public pipeline(commands: CallableFunction, scannerLeaseOwner?: string) {
+        if (RedisHandlesStore._projectionPipelineDepth) throw new Error('RedisHandlesStore.pipeline() called during a projection pipeline');
         if (RedisHandlesStore._pipeline !== undefined) {
             // Fail loudly on reentrance — the previous behavior silently
             // overwrote the outer pipeline's queued commands, causing writes
@@ -76,7 +78,9 @@ export class RedisHandlesStore implements IApiStore {
             if (pipelineCommands.length === 0) {
                 return [];
             }
-            const results = this.redisClientCall('batch', pipelineCommands);
+            const results = scannerLeaseOwner
+                ? this.redisClientCall('scannerBatch', getApiScannerLeaseKey(), scannerLeaseOwner, pipelineCommands)
+                : this.redisClientCall('batch', pipelineCommands);
             for (let i = 0; i < results.length; i++) {
                 // All results are returned
                 // Only used to rehydrate the hgetall
@@ -260,15 +264,16 @@ export class RedisHandlesStore implements IApiStore {
             // A missing snapshot may initialize genesis ONLY when no original data exists.
             requireEmpty: !snapshot, pattern: getApiNamespaceScanPattern(), dataRoots: this.snapshotDataRoots()
         });
-        if (!admitted) throw new Error('Snapshot original image or ownership changed; original cache preserved');
+        if (!admitted) throw new Error('Snapshot original image or ownership changed, or a publication ticket is pending');
         this.snapshotFence = fence;
         const stageTag = getApiStagingTag(owner);
         const importedMetrics = { utxoSchemaVersion: currentUTxOSchemaVersion, indexSchemaVersion: this.getIndexSchemaVersion(), currentBlockHash: id, currentSlot: slot, startTimestamp: Date.now() };
+        let publicationOutcomeUnknown = false;
         try {
             if (snapshot) {
                 // A progress marker describes in-place writes, never a staged prefix: always replay from the start into staging.
-                // Anything under the staging prefix is residue of a dead run (we hold the scanner lease), so clear it first.
-                this.clearStage();
+                // Other prefixes may be evidence of an unresolved publication; never clear them here.
+                this.clearStage(stageTag);
                 withSnapshotStage(owner, () => {
                     for (const entries of mintingChunks) {
                         this.pipeline(() => {
@@ -292,10 +297,14 @@ export class RedisHandlesStore implements IApiStore {
                     this.setMetrics(importedMetrics);
                 });
                 // One fenced server script re-checks both owners and the unchanged original image, then swaps staging into place.
+                publicationOutcomeUnknown = true;
                 const published = this.redisClientCall('snapshotPublish', {
                     liveTag: getApiCacheTag(), stageTag, liveRoots: this.snapshotDataRoots(), originalMetrics, originalProgress
                 });
+                publicationOutcomeUnknown = ![0, 1, -1, -2].includes(published);
+                if (publicationOutcomeUnknown) throw new Error('Snapshot publication outcome unknown; remaining staging retained');
                 if (published === 0) throw new Error('Snapshot ownership fence lost before publication; original cache preserved');
+                if (published === -2) throw new Error('Snapshot publication held by a pending publication ticket');
                 if (published !== 1) throw new Error('Snapshot original image changed or staging incomplete; original cache preserved');
             } else {
                 // Fresh 404 admission proved there is no data to replace; this single metrics write is already fenced.
@@ -305,8 +314,9 @@ export class RedisHandlesStore implements IApiStore {
         } finally {
             this.snapshotFence = undefined;
             try {
-                // Staging is private to this owner's prefix, so dropping it after losing the lease cannot touch a successor.
-                if (snapshot) this.redisClientCall('snapshotDropStage', stageTag);
+                // A thrown publication call may have executed partially or completely. Preserve any remaining staging;
+                // without a durable ticket this is containment, not successor reconciliation.
+                if (snapshot && !publicationOutcomeUnknown) this.redisClientCall('snapshotDropStage', stageTag);
             } finally {
                 this.redisClientCall('snapshotRelease', fence);
             }
@@ -536,10 +546,34 @@ export class RedisHandlesStore implements IApiStore {
         return (results ?? []).map(({ score, element }) => ({ slot: Number(score), hash: element.toString() }));
     }
 
+    public rewindScannedBlocks(slot: number, orphans: string[]): void {
+        this.redisClientCall('zremRangeByScore', getApiScannedBlocksKey(), { value: slot, isInclusive: false }, '+');
+        if (orphans.length) this.redisClientCall('zrem', getApiScannedBlocksKey(), orphans);
+    }
+
+    public recordHandleBurn(slot: number, blockHash: string, name: string): void {
+        this.redisClientCall('zadd', getApiHandleBurnsKey(), [{ element: JSON.stringify({ slot, hash: blockHash, name }), score: slot }]);
+    }
+
+    public listHandleBurns(minSlot: number, maxSlot: number): { raw: string; slot: number; hash: string; name: string }[] {
+        const results = this.redisClientCall('zrange', getApiHandleBurnsKey(), { type: 'byScore', start: { value: minSlot }, end: { value: maxSlot } }) as GlideString[] | null;
+        return (results ?? []).map((raw) => ({ raw: raw.toString(), ...JSON.parse(raw.toString()) }));
+    }
+
+    public removeHandleBurns(raws: string[]): void {
+        if (raws.length) this.redisClientCall('zrem', getApiHandleBurnsKey(), raws);
+    }
+
     public trimScannedBlocksToRecent(keep: number): void {
         // Keep the top `keep` highest-score entries (most recent slots). ZREMRANGEBYRANK
         // indices are 0-based; removing [0, -keep-1] leaves the last `keep` entries intact.
         this.redisClientCall('zremRangeByRank', getApiScannedBlocksKey(), 0, -keep - 1);
+        const oldest = this.redisClientCall('zrangeWithScores', getApiScannedBlocksKey(), { start: 0, end: 0 }) as { score: number }[] | null;
+        if (oldest?.length) {
+            // A block can contain many burns. Retain every burn in the retained block window,
+            // not merely the same number of burn records as blocks.
+            this.redisClientCall('zremRangeByScore', getApiHandleBurnsKey(), '-', { value: oldest[0].score, isInclusive: false });
+        }
     }
 
     public getScoresFromOrderedSet(index: IndexNames, values: string[]): number[] {
@@ -648,14 +682,14 @@ export class RedisHandlesStore implements IApiStore {
 
     private snapshotDataRoots(): string[] {
         return [...Object.values(IndexNames).map(index => getApiIndexRootKey(index)), getApiMetricsKey(),
-            getApiMptRootHashKey(), getApiRegistryLabelsKey(), getApiScannedBlocksKey()];
+            getApiMptRootHashKey(), getApiRegistryLabelsKey(), getApiScannedBlocksKey(), getApiHandleBurnsKey()];
     }
 
-    // Fenced clear of every staging prefix (dead runs included); only called while holding the loader and scanner leases.
-    private clearStage() {
+    // Only this attempt's prefix may be cleared; older prefixes can contain unknown-outcome evidence.
+    private clearStage(stageTag: string) {
         let cursor = '0';
         do {
-            const [nextCursor, keys] = (this.redisClientCall('scan', cursor, { match: getApiStagingScanPattern(), count: 1000 })) as [string, string[]];
+            const [nextCursor, keys] = (this.redisClientCall('scan', cursor, { match: `${stageTag}:*`, count: 1000 })) as [string, string[]];
             cursor = nextCursor;
             if (keys?.length > 0) this.redisClientCall('del', keys);
         } while (cursor !== '0');
@@ -713,7 +747,7 @@ export class RedisHandlesStore implements IApiStore {
         return this.rehydrateObject(key, fields);
     }
 
-    private rehydrateObject(key: string, fields: HashDataType): Record<string, any> | undefined {
+    protected rehydrateObject(key: string, fields: HashDataType): Record<string, any> | undefined {
         const result: Record<string, any> = {};
         if (!fields || fields.length == 0) return undefined;
         //                                  very annoying workaround for the difference in normal and batch variants of `hgetall()`
@@ -735,13 +769,17 @@ export class RedisHandlesStore implements IApiStore {
     }
 
     public redisClientCall(cmd: string, ...args: any[]) {
-        if (RedisHandlesStore._pipeline && cmd != 'batch') {
+        if (RedisHandlesStore._pipeline && cmd !== 'batch' && cmd !== 'scannerBatch') {
             // scard needs to go through for removeValueFromIndexedSet to work right
             if (cmd != 'scard') {
                 RedisHandlesStore._pipeline.push([cmd, args]);
                 return;
             }
         }
+        return this.dispatch(cmd, ...args);
+    }
+
+    protected dispatch(cmd: string, ...args: any[]) {
         const start = Date.now();
 
         const id = RedisHandlesStore._id++;
@@ -770,7 +808,7 @@ export class RedisHandlesStore implements IApiStore {
 
         const { ok, result, error } = msg.message;
         if (!ok) {
-            const message = error?.message || `GlideClient ${cmd} failed`;
+            const message = cmd === 'customCommand' ? 'Valkey customCommand failed' : error?.message || `GlideClient ${cmd} failed`;
             Logger.log({ message, category: LogCategory.ERROR, event: 'redisClientCall.errorFromPostMessage' });
             throw new Error(message);
         }

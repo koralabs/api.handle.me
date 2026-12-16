@@ -14,6 +14,8 @@
 - [Runtime Entrypoints](./spec/runtime-entrypoints.md)
 - [@handlecontract Script Discovery](./spec/handlecontract-script-discovery.md)
 - [Scanner Recovery Runbook](./spec/scanner-recovery-runbook.md)
+- [Scanner Datum Availability — Migration Design](./spec/scanner-datum-availability.md)
+- [Scanner Image Publication — Design Direction](./spec/scanner-image-publication.md)
 - [Snapshot Admission and Ownership](./spec/snapshot-admission.md)
 - [Target-specific Mainnet Guard Readiness](./spec/mainnet-guard-readiness.md)
 - [Mainnet Provider Continuation](./spec/mainnet-provider-continuation.md)

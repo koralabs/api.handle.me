@@ -83,7 +83,7 @@ it('bounds a pagination retry by proposed start and preserves the hold', async (
 const txFixture = (url: string, scriptStatus = 200, metadataStatus = 200) => {
     if (url.includes('/utxos')) return response({ inputs: [], outputs: [{ output_index: 0, address: 'addr-fixture', amount: [{ unit: 'lovelace', quantity: '1' }], reference_script_hash: 'script' }] });
     if (url.includes('/txs/') && url.includes('/metadata')) return response([], metadataStatus);
-    if (url.includes('/txs/')) return response({ block: 'block', slot: 10, block_height: 1, asset_mint_or_burn_count: 1 });
+    if (url.includes('/txs/')) return response({ block: 'block', slot: 10, block_height: 1, valid_contract: true, asset_mint_or_burn_count: 1 });
     if (url.endsWith('/cbor')) return response({ cbor: 'abcd' });
     return response(scriptStatus === 200 ? { type: 'plutusV3' } : { error: 'metadata unavailable' }, scriptStatus);
 };

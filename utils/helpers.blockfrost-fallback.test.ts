@@ -49,9 +49,12 @@ describe('Blockfrost fallback functions', () => {
 
     describe('fetchBlockfrostTxInfo', () => {
         const mockTxData = {
+            hash: 'tx_abc',
             block: 'block_hash_abc',
             block_height: 12345,
+            index: 3,
             slot: 67890,
+            valid_contract: true,
             asset_mint_or_burn_count: 1
         };
 
@@ -127,6 +130,8 @@ describe('Blockfrost fallback functions', () => {
             expect(result.tx_hash).toBe('tx_abc');
             expect(result.block_hash).toBe('block_hash_abc');
             expect(result.block_height).toBe(12345);
+            expect(result.tx_block_index).toBe(3);
+            expect(result.valid_contract).toBe(true);
             expect(result.absolute_slot).toBe(67890);
             expect(result.inputs).toEqual([{ tx_hash: 'prev_tx', tx_index: 0 }]);
             expect(result.outputs).toHaveLength(2);
@@ -137,6 +142,77 @@ describe('Blockfrost fallback functions', () => {
             expect(result.outputs[0].asset_list[0].asset_name).toBe('68616e646c65');
             expect(result.outputs[1].datum_hash).toBe('datum_hash_123');
             expect(result.metadata).toHaveProperty('721');
+        });
+
+        it.each([
+            ['transaction', undefined], ['transaction', null], ['utxo', undefined], ['utxo', null]
+        ])('retains existing compatibility when %s hash is %p', async (source, hash) => {
+            // Invariant: an absent response hash is not newly treated as a contradiction.
+            // Requiring the field would reject these pre-existing supported fixtures.
+            global.fetch = jest.fn().mockImplementation(async (url: string) => {
+                if (url.includes('/utxos')) return jsonResponse({ ...mockUtxoData, hash: source === 'utxo' ? hash : 'tx_abc' });
+                if (url.includes('/metadata')) return jsonResponse(mockMetadata);
+                return jsonResponse({ ...mockTxData, hash: source === 'transaction' ? hash : 'tx_abc' });
+            }) as any;
+            const result = await fetchBlockfrostTxInfo('tx_abc');
+            expect(result.tx_hash).toBe('tx_abc');
+            expect(result.inputs).toEqual([{ tx_hash: 'prev_tx', tx_index: 0 }]);
+            expect(result.outputs.map(output => output.tx_index)).toEqual([0, 1]);
+        });
+
+        it.each(['transaction', 'utxo'])('rejects contradictory %s identity before mapping effects', async source => {
+            // Invariant: fallback effects may not be relabeled with the requested transaction hash
+            // when either response explicitly identifies a different transaction.
+            // Removing the corresponding identity check returns an apparently valid tx_abc.
+            const fetchMock = jest.fn().mockImplementation(async (url: string) => {
+                if (url.includes('/utxos')) return jsonResponse({ ...mockUtxoData, hash: source === 'utxo' ? 'foreign_tx' : 'tx_abc' });
+                if (url.includes('/metadata')) return jsonResponse(mockMetadata);
+                return jsonResponse({ ...mockTxData, hash: source === 'transaction' ? 'foreign_tx' : 'tx_abc' });
+            });
+            global.fetch = fetchMock as any;
+            await expect(fetchBlockfrostTxInfo('tx_abc')).rejects.toThrow(/identity contradicts its request/);
+            expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/metadata'))).toBe(false);
+            if (source === 'transaction') expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/utxos'))).toBe(false);
+        });
+
+        it.each([false, undefined, null, 'true'])('holds unqualified contract validity %p', async (valid_contract) => {
+            // Invariant: unsupported or unproved contract effects never become apparent normal transaction effects.
+            // Removing the validity check would return the normal outputs for these responses.
+            const fetchMock = jest.fn().mockImplementation(async (url: string) =>
+                jsonResponse(url.includes('/utxos') ? mockUtxoData : { ...mockTxData, valid_contract }));
+            global.fetch = fetchMock as any;
+            await expect(fetchBlockfrostTxInfo('tx_abc')).rejects.toThrow('Blockfrost transaction contract validity or effects are unqualified');
+            expect(fetchMock.mock.calls.map(([url]) => url)).not.toContain(expect.stringContaining('/utxos'));
+        });
+
+        it.each(['missing inputs', 'missing outputs', 'missing input amounts', 'missing output amounts'])(
+            'refuses %s instead of fabricating a partial transaction', async (failure) => {
+                // Invariant: every normalized transaction has the input/output amounts needed to derive mint and burn effects.
+                // Removing the completeness check silently treats an absent list as empty and returns a partial transaction.
+                const incomplete = structuredClone(mockUtxoData) as any;
+                if (failure === 'missing inputs') delete incomplete.inputs;
+                if (failure === 'missing outputs') delete incomplete.outputs;
+                if (failure === 'missing input amounts') delete incomplete.inputs[0].amount;
+                if (failure === 'missing output amounts') delete incomplete.outputs[0].amount;
+                global.fetch = jest.fn().mockImplementation(async (url: string) =>
+                    jsonResponse(url.includes('/utxos') ? incomplete : mockTxData)) as any;
+                await expect(fetchBlockfrostTxInfo('tx_abc')).rejects.toThrow('Blockfrost transaction UTxO details are incomplete');
+            }
+        );
+
+        it('does not require amounts for reference inputs or collateral excluded from balance derivation', async () => {
+            // Invariant: excluded UTxOs are not used to calculate normal transaction effects.
+            // Requiring their amounts would reject this otherwise complete normal transaction.
+            const data = structuredClone(mockUtxoData) as any;
+            data.inputs.push({ tx_hash: 'reference', output_index: 1, reference: true }, { collateral: true });
+            data.outputs.push({ collateral: true });
+            global.fetch = jest.fn().mockImplementation(async (url: string) =>
+                jsonResponse(url.includes('/utxos') ? data : url.includes('/metadata') ? mockMetadata : mockTxData)) as any;
+            const result = await fetchBlockfrostTxInfo('tx_abc');
+            expect(result.inputs).toEqual([{ tx_hash: 'prev_tx', tx_index: 0 }]);
+            expect(result.reference_inputs).toEqual([{ tx_hash: 'reference', tx_index: 1 }]);
+            expect(result.outputs).toHaveLength(2);
+            expect(result.assets_minted).toEqual([]);
         });
 
         it('computes minted assets from input/output difference', async () => {
@@ -174,7 +250,7 @@ describe('Blockfrost fallback functions', () => {
                 if (url.includes('/metadata')) {
                     return jsonResponse({}, 404, 'Not Found');
                 }
-                return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 1 });
+                return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 1 });
             });
             global.fetch = fetchMock as any;
 
@@ -213,7 +289,7 @@ describe('Blockfrost fallback functions', () => {
                 if (url.includes('/utxos')) {
                     return jsonResponse(noMintUtxoData);
                 }
-                return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 0 });
+                return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 0 });
             });
             global.fetch = fetchMock as any;
 
@@ -248,7 +324,7 @@ describe('Blockfrost fallback functions', () => {
                 if (url.includes('/utxos')) {
                     return jsonResponse(inlineDatumUtxoData);
                 }
-                return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 0 });
+                return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 0 });
             });
             global.fetch = fetchMock as any;
 
@@ -272,7 +348,7 @@ describe('Blockfrost fallback functions', () => {
 
             const fetchMock = jest.fn().mockImplementation(async (url: string) => {
                 if (url.includes('/utxos')) return jsonResponse(collateralUtxoData);
-                return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 0 });
+                return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 0 });
             });
             global.fetch = fetchMock as any;
 
@@ -298,7 +374,7 @@ describe('Blockfrost fallback functions', () => {
 
             const fetchMock = jest.fn().mockImplementation(async (url: string) => {
                 if (url.includes('/utxos')) return jsonResponse(refInputUtxoData);
-                return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 0 });
+                return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 0 });
             });
             global.fetch = fetchMock as any;
 
@@ -347,7 +423,7 @@ describe('Blockfrost fallback functions', () => {
         it('throws when reference_script_hash is set but cbor fetch fails', async () => {
             const fetchMock = jest.fn().mockImplementation(async (url: string) => {
                 if (url.includes('/txs/tx_with_ref_script') && !url.includes('/utxos') && !url.includes('/metadata')) {
-                    return jsonResponse({ block: 'b', block_height: 1, slot: 1, asset_mint_or_burn_count: 0 });
+                    return jsonResponse({ block: 'b', block_height: 1, slot: 1, valid_contract: true, asset_mint_or_burn_count: 0 });
                 }
                 if (url.includes('/txs/tx_with_ref_script/utxos')) {
                     return jsonResponse({

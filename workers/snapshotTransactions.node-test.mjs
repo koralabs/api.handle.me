@@ -4,7 +4,7 @@ import { S3Client, ListBucketsCommand } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { GlideClient } from '@valkey/valkey-glide';
-import { claimSnapshot, fencedSnapshotCall } from './redisSync.worker.js';
+import { claimSnapshot, fencedScannerBatch, fencedSnapshotCall } from './redisSync.worker.js';
 
 // Invariant: the native integration profile retains AWS denial while real Valkey works.
 // Removing transport fencing makes this fail instead of returning TEST_NETWORK_DENIED.
@@ -97,6 +97,28 @@ test('fenced writes stop after ownership changes, including between read and tra
     await assert.rejects(fencedSnapshotCall(boundary, args.fence, 'hset', [args.metricsKey, { currentSlot: 'bad' }]), /fence changed/);
     assert.deepEqual(await image(args.metricsKey), before);
     assert.equal(await client.get(args.fence.key), 'new-owner-during-exec');
+});
+
+// Invariant: the cursor and fork projection publish together under the same lease.
+// Negative control: dropping WATCH applies both writes after the second client steals the lease.
+test('rewind transaction refuses publication when the lease changes after WATCH', async () => {
+    const { fence, metricsKey } = await setup();
+    const orphan = key('orphan');
+    await client.set(orphan, 'fork-only');
+    const batch = [['del', [[orphan]]], ['hset', [metricsKey, { currentBlockHash: 'canonical', currentSlot: '9' }]]];
+    const boundary = {
+        watch: keys => client.watch(keys), get: key => client.get(key), unwatch: () => client.unwatch(),
+        exec: async (...args) => {
+            await peer.set(fence.scannerKey, 'successor');
+            return client.exec(...args);
+        }
+    };
+    await assert.rejects(fencedScannerBatch(boundary, fence.scannerKey, fence.scannerOwner, batch), /fence changed/);
+    assert.equal(await client.get(orphan), 'fork-only');
+    assert.deepEqual(await image(metricsKey), [['currentBlockHash', 'original'], ['currentSlot', '10']]);
+    await fencedScannerBatch(client, fence.scannerKey, 'successor', batch);
+    assert.equal(await client.get(orphan), null);
+    assert.deepEqual(await image(metricsKey), [['currentBlockHash', 'canonical'], ['currentSlot', '9']]);
 });
 
 // Invariant: a legacy importer reserves the absent scanner lease atomically with admission.
