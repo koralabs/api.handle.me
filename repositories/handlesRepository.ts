@@ -589,12 +589,12 @@ export class HandlesRepository {
     }
 
     public removeUTxOs(utxos: string[]) {
-        this.store.pipeline(() => {
-            for (const utxo of utxos) {
-                this.store.removeValuesFromOrderedSet(IndexNames.UTXO_SLOT, utxo);
-                this.store.removeKeyFromIndex(IndexNames.UTXO, utxo);
-            }
-        });
+        this.store.pipeline(() => utxos.forEach(utxo => this.removeUTxO(utxo)));
+    }
+
+    public removeUTxO(id: string) {
+        this.store.removeValuesFromOrderedSet(IndexNames.UTXO_SLOT, id);
+        this.store.removeKeyFromIndex(IndexNames.UTXO, id);
     }
 
     public addMintData(mintData: Map<string, MintingData[]>) {    
@@ -607,7 +607,7 @@ export class HandlesRepository {
         });
     }
 
-    private buildMintDataFromUTxOs(utxos: UTxOWithTxInfo[]): Map<string, MintingData[]> {
+    public buildMintDataFromUTxOs(utxos: UTxOWithTxInfo[]): Map<string, MintingData[]> {
         const mintData = new Map<string, MintingData[]>();
         for (const utxo of utxos) {
             for (const assetName of this.getMintedAssetNames(utxo)) {
@@ -919,54 +919,50 @@ export class HandlesRepository {
     }
 
     public removeHandle(handle: StoredHandle | RewoundHandle): void {
-        const handleName = handle.name;
         const amount = handle.amount - 1;
+        if (amount <= 0) this.removeHandleProjection(handle);
+        else this.save({ ...handle, amount }, handle);
+    }
 
-        if (amount <= 0) {
-            // if (handle.name == 'ap@adaprotocol')
-            //     debugLog('ap@adaprotocol being burned', slotNumber, handle);
-            this.store.removeKeyFromIndex(IndexNames.HANDLE, handle.name);
+    /** Remove an entire projection when the chain proves it is no longer valid, not one copy as for a burn. */
+    public removeHandleProjection(handle: StoredHandle | RewoundHandle, holders?: Map<string, HolderHandleNames>): void {
+        const handleName = handle.name;
+        this.store.removeKeyFromIndex(IndexNames.HANDLE, handleName);
 
-            // WS1 registry: the 222/000 is gone, so the key leaves the MPT — drop its registry value.
-            this.registryStore.setHandleRegistryLabels?.(handleName, '');
+        // WS1 registry: the 222/000 is gone, so the key leaves the MPT — drop its registry value.
+        this.registryStore.setHandleRegistryLabels?.(handleName, '');
 
-            // set all one-to-many indexes
-            this.store.removeValueFromIndexedSet(IndexNames.RARITY, handle.rarity, handleName)
-            this.store.removeValueFromIndexedSet(IndexNames.OG, Number(handle.og_number), handleName);
-            this.store.removeValueFromIndexedSet(IndexNames.CHARACTER, handle.characters, handleName)
-            const payment_key_hash = getPaymentKeyHash(handle.resolved_addresses.ada)!;
-            this.store.removeValueFromIndexedSet(IndexNames.PAYMENT_KEY_HASH, payment_key_hash, handleName)
-            this.store.removeValueFromIndexedSet(IndexNames.ADDRESS, handle.resolved_addresses.ada, handleName)
-            this.store.removeValueFromIndexedSet(IndexNames.NUMERIC_MODIFIER, handle.numeric_modifiers, handleName)
-            this.store.removeValueFromIndexedSet(IndexNames.LENGTH, handle.length, handleName)
+        // set all one-to-many indexes
+        this.store.removeValueFromIndexedSet(IndexNames.RARITY, handle.rarity, handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.OG, Number(handle.og_number > 0), handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.CHARACTER, handle.characters, handleName);
+        const payment_key_hash = getPaymentKeyHash(handle.resolved_addresses.ada)!;
+        this.store.removeValueFromIndexedSet(IndexNames.PAYMENT_KEY_HASH, payment_key_hash, handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.ADDRESS, handle.resolved_addresses.ada, handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.NUMERIC_MODIFIER, handle.numeric_modifiers, handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.LENGTH, handle.length, handleName);
 
-            // save() writes to HANDLE_TYPE, PERSONALIZED, and SLOT — burn must clean them too,
-            // or searches filtered by those indexes will return keys that no longer exist in HANDLE.
-            this.store.removeValueFromIndexedSet(IndexNames.HANDLE_TYPE, handle.handle_type, handleName);
-            // Remove from both PERSONALIZED buckets instead of recomputing the current value.
-            // Recomputation (image_hash vs standard_image_hash + personalization fields) can
-            // disagree with what save() wrote if the on-handle state has drifted from legacy
-            // imports or partial updates, leaving an orphan in the opposite bucket. SREM on the
-            // wrong bucket is a no-op, so this is defensive without side effects.
-            this.store.removeValueFromIndexedSet(IndexNames.PERSONALIZED, 0, handleName);
-            this.store.removeValueFromIndexedSet(IndexNames.PERSONALIZED, 1, handleName);
-            this.store.removeValuesFromOrderedSet(IndexNames.SLOT, handleName);
+        // save() writes to HANDLE_TYPE, PERSONALIZED, and SLOT — burn must clean them too,
+        // or searches filtered by those indexes will return keys that no longer exist in HANDLE.
+        this.store.removeValueFromIndexedSet(IndexNames.HANDLE_TYPE, handle.handle_type, handleName);
+        // Remove from both PERSONALIZED buckets instead of recomputing the current value.
+        // Recomputation (image_hash vs standard_image_hash + personalization fields) can
+        // disagree with what save() wrote if the on-handle state has drifted from legacy
+        // imports or partial updates, leaving an orphan in the opposite bucket. SREM on the
+        // wrong bucket is a no-op, so this is defensive without side effects.
+        this.store.removeValueFromIndexedSet(IndexNames.PERSONALIZED, 0, handleName);
+        this.store.removeValueFromIndexedSet(IndexNames.PERSONALIZED, 1, handleName);
+        this.store.removeValuesFromOrderedSet(IndexNames.SLOT, handleName);
 
-            // delete from subhandles index
-            if (handleName.includes('@')) {
-                const rootHandle = handleName.split('@')[1];
-                this.store.removeValueFromIndexedSet(IndexNames.SUBHANDLE, rootHandle, handleName);
-            }
-
-            // remove the handle from the holder
-            this._removeHandleFromHolder(handle.holder, handleName);
-
-            // if (handle.name == 'ap@adaprotocol')
-            //     debugLog('ap@adaprotocol burned', slotNumber, this.store.getHandle(handle.name));
-        } else {
-            const updatedHandle = { ...handle, amount };
-            this.save(updatedHandle, handle);
+        // delete from subhandles index
+        if (handleName.includes('@')) {
+            const rootHandle = handleName.split('@')[1];
+            this.store.removeValueFromIndexedSet(IndexNames.SUBHANDLE, rootHandle, handleName);
         }
+
+        // remove the handle from the holder
+        this._removeHandleFromHolder(handle.holder, handleName, holders);
+        if (holders && handle.id_hash) this.store.removeValueFromIndexedSet(IndexNames.HASH_OF_STAKE_KEY_HASH, handle.id_hash.replace('0x', '').slice(34), handleName);
     }
 
     public updateHolder(handle: StoredHandle, holders?: Map<string, HolderHandleNames>) {

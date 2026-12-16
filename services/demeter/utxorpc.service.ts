@@ -1,4 +1,5 @@
 import { CardanoSyncClient, CardanoTxEvent, CardanoWatchClient } from '@utxorpc/sdk';
+import { isDeepStrictEqual } from 'node:util';
 import { bech32 } from 'bech32';
 import { KoiosTxInfo } from '../../interfaces/provider.interface';
 
@@ -20,6 +21,13 @@ export class DemeterRollbackError extends Error {
     constructor(public readonly block: DemeterBlockRef) {
         super(`Demeter reported a rollback at slot ${block.slot} (${block.hash})`);
         this.name = 'DemeterRollbackError';
+    }
+}
+
+export class DemeterSourceProofError extends Error {
+    constructor() {
+        super('Filtered Demeter stream does not prove complete transactions, first-parent ancestry, and the target boundary');
+        this.name = 'DemeterSourceProofError';
     }
 }
 
@@ -151,14 +159,23 @@ const eventRef = (event: CardanoTxEvent): DemeterBlockRef => {
     if (!header?.hash?.length || !header.slot || !header.height) {
         throw new Error('Demeter event is missing its block reference');
     }
-    return {
+    const ref = {
         slot: Number(header.slot),
         hash: toHex(header.hash),
         height: Number(header.height)
     };
+    if (!Number.isSafeInteger(ref.slot) || ref.slot <= 0 || !Number.isSafeInteger(ref.height) || ref.height <= 0 || !/^[a-f0-9]{64}$/.test(ref.hash)) {
+        throw new Error('Demeter event has an invalid block reference');
+    }
+    return ref;
 };
 
-const sameBlock = (left: DemeterBlockRef, right: DemeterBlockRef) => left.slot === right.slot && left.hash === right.hash;
+const sameBlock = (left: DemeterBlockRef, right: DemeterBlockRef) => left.slot === right.slot && left.hash === right.hash && left.height === right.height;
+const eventTransactionHash = (bytes: Uint8Array): string => {
+    const hash = toHex(bytes);
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Demeter returned an invalid transaction hash');
+    return hash;
+};
 
 export const consumeCompleteDemeterBlocks = async (
     events: AsyncIterable<CardanoTxEvent>,
@@ -167,19 +184,27 @@ export const consumeCompleteDemeterBlocks = async (
 ): Promise<void> => {
     let pending: DemeterBlock | undefined;
     let lastCommittedHeight: number | undefined;
-    const seenTxs = new Set<string>();
+    const seenTxs = new Map<string, KoiosTxInfo | null>();
 
     for await (const event of events) {
         const ref = eventRef(event);
         if (event.action === 'undo') throw new DemeterRollbackError(ref);
+        // Passing the target slot, or observing the target hash at another slot,
+        // cannot prove that the ReadTip boundary was actually in this stream.
+        if (ref.slot > targetTip.slot || (ref.slot === targetTip.slot && ref.hash !== targetTip.hash) ||
+            (ref.hash === targetTip.hash && ref.slot !== targetTip.slot)) {
+            throw new Error(`Demeter stream did not prove the ReadTip boundary at ${targetTip.slot} (${targetTip.hash})`);
+        }
 
         if (pending && sameBlock(pending.ref, ref)) {
             if (event.action === 'apply') {
-                const txHash = toHex(event.Tx.hash);
-                if (!seenTxs.has(txHash)) {
-                    const tx = convertDemeterTx(event.Tx, event.Block);
+                const txHash = eventTransactionHash(event.Tx.hash);
+                const tx = convertDemeterTx(event.Tx, event.Block);
+                if (seenTxs.has(txHash)) {
+                    if (!isDeepStrictEqual(seenTxs.get(txHash), tx)) throw new Error('Demeter repeated a transaction with contradictory contents');
+                } else {
                     if (tx) pending.transactions.push(tx);
-                    seenTxs.add(txHash);
+                    seenTxs.set(txHash, tx);
                 }
             }
             continue;
@@ -189,6 +214,9 @@ export const consumeCompleteDemeterBlocks = async (
             if (ref.height !== pending.ref.height + 1) {
                 throw new Error(`Demeter block stream skipped height ${pending.ref.height + 1}; saw ${ref.height}`);
             }
+            if (ref.slot <= pending.ref.slot || ref.hash === pending.ref.hash) {
+                throw new Error('Demeter block stream repeated or regressed its block identity');
+            }
             await onBlock(pending);
             lastCommittedHeight = pending.ref.height;
             pending = undefined;
@@ -197,17 +225,14 @@ export const consumeCompleteDemeterBlocks = async (
             throw new Error(`Demeter block stream skipped height ${lastCommittedHeight + 1}; saw ${ref.height}`);
         }
 
-        if (ref.slot > targetTip.slot || ref.hash === targetTip.hash) return;
-        if (ref.slot === targetTip.slot) {
-            throw new Error(`Demeter stream reached slot ${ref.slot} on ${ref.hash}, but ReadTip reported ${targetTip.hash}`);
-        }
+        if (ref.slot === targetTip.slot && ref.hash === targetTip.hash) return;
 
         pending = { ref, transactions: [] };
         if (event.action === 'apply') {
-            const txHash = toHex(event.Tx.hash);
+            const txHash = eventTransactionHash(event.Tx.hash);
             const tx = convertDemeterTx(event.Tx, event.Block);
             if (tx) pending.transactions.push(tx);
-            seenTxs.add(txHash);
+            seenTxs.set(txHash, tx);
         }
     }
 
@@ -286,6 +311,10 @@ const rawWatchEvents = async function* (
     }
 };
 
+const requireFilteredStreamProof = (): void => {
+    throw new DemeterSourceProofError();
+};
+
 export const scanDemeterBlocks = async (
     start: ChainPoint,
     policies: string[],
@@ -293,6 +322,9 @@ export const scanDemeterBlocks = async (
     onBlock: (block: DemeterBlock, targetTip: ChainPoint) => Promise<void>
 ): Promise<ChainPoint> => {
     if (!policies.length) throw new Error('Demeter scanning requires at least one policy');
+    // WatchTx supplies filtered events and BlockRef, not a complete listing or parent proof.
+    // Refuse before opening a provider connection; the buffering below alone is not admission.
+    requireFilteredStreamProof();
     const tip = await getClients().sync.readTip();
     const targetTip = { slot: Number(tip.slot), hash: tip.hash };
     if (targetTip.slot <= start.slot && targetTip.hash === start.hash) return targetTip;

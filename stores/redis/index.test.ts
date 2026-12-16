@@ -44,6 +44,30 @@ describe('RedisHandlesStore critical path tests', () => {
         jest.restoreAllMocks();
     });
 
+    it('routes store operations and deferred pipeline commands through the dispatch boundary', () => {
+        // Invariant: an alternate command transport sees ordinary and batched store operations in order.
+        // Negative control: bypassing dispatch for a batch loses the staged writes and this read fails.
+        class MemoryStore extends RedisHandlesStore {
+            private values = new Map<string, string>();
+            protected dispatch(command: string, ...args: any[]): any {
+                if (command === 'batch') return args[0].map(([op, values]: [string, any[]]) => this.dispatch(op, ...values));
+                if (command === 'set') return this.values.set(args[0], args[1]);
+                if (command === 'get') return this.values.get(args[0]);
+                throw new Error(`Unexpected command ${command}`);
+            }
+        }
+        const store = new MemoryStore();
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'missing')).toBeUndefined();
+        store.setValueOnIndex(IndexNames.HANDLE, 'alice', 'old');
+        store.pipeline(() => {
+            store.setValueOnIndex(IndexNames.HANDLE, 'alice', 'new');
+            store.setValueOnIndex(IndexNames.HANDLE, 'bob', 'other');
+        });
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'alice')).toBe('new');
+        expect(store.getValueFromIndex(IndexNames.HANDLE, 'bob')).toBe('other');
+        expect(() => store.redisClientCall('unexpected')).toThrow('Unexpected command unexpected');
+    });
+
     it('getAllHandleRegistryLabels maps glide HashDataType (field/value Buffer array) to a decoded Record', () => {
         // valkey-glide hgetall returns HashDataType — a { field, value }[] array of GlideString
         // (Buffer) members. Casting it to Record and indexing by handle name yields undefined, so the
@@ -444,7 +468,7 @@ describe('RedisHandlesStore critical path tests', () => {
         expectReadOnlySnapshotAttempt(redisSpy);
         expect(setMetricsSpy).not.toHaveBeenCalled();
         metrics = {};
-        await expect(store.tryPopulateFromS3UTxOs({} as any)).rejects.toThrow('original cache preserved');
+        await expect(store.tryPopulateFromS3UTxOs({} as any)).rejects.toThrow('original image or ownership changed, or a publication ticket is pending');
         expect(setMetricsSpy).not.toHaveBeenCalled();
         admitted = true;
         jest.spyOn(store, 'getMetrics').mockReturnValue({ handleCount: 0 } as any);
@@ -1208,6 +1232,19 @@ describe('RedisHandlesStore critical path tests', () => {
         };
         expect(() => store.redisClientCall('get', 'key')).toThrow('worker-failed');
         expect(loggerSpy).toHaveBeenCalledWith(expect.objectContaining({ event: 'redisClientCall.errorFromPostMessage' }));
+    });
+
+    it('reports unexpected custom command errors without exposing a worker payload', () => {
+        // Invariant: unexpected Lua transport failures still emit ERROR while staged data never reaches logs or callers.
+        // Removing redaction exposes the unique secret carried by a legacy or malformed worker error.
+        const store = new RedisHandlesStore();
+        const log = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
+        jest.spyOn(Atomics, 'wait').mockReturnValue('ok' as never);
+        const secret = 'private-undo-image';
+        (RedisHandlesStore as any)._worker = { postMessage: ({ id, reply }: any) => reply.postMessage({ id, ok: false, error: { message: `failed EVAL ${secret}` } }) };
+        expect(() => store.redisClientCall('customCommand', ['EVAL', secret])).toThrow('Valkey customCommand failed');
+        expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: 'redisClientCall.errorFromPostMessage', message: 'Valkey customCommand failed' }));
+        expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
     });
 
     it('queues calls during pipeline mode and returns successful worker results', () => {

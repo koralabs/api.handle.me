@@ -25,7 +25,7 @@ afterAll(() => repo.destroy());
 const loadRuntime = async () => {
     repo.rollBackToGenesis();
     repo.setMetrics({
-        currentSlot: 140, lastSlot: 1000, currentBlockHash: 'budget-anchor', tipBlockHash: 'budget-tip',
+        currentSlot: 140, lastSlot: 1000, currentBlockHash: 'a7'.repeat(32), tipBlockHash: 'budget-tip',
         utxoSchemaVersion: Number(store.getUTxOSchemaVersion()),
         indexSchemaVersion: Number(store.getIndexSchemaVersion()), lockLambdas: runtime.unlocked
     });
@@ -51,13 +51,13 @@ const providerBoundary = (clock: { now: number }, requests: RequestRecord[], exp
         let data: unknown;
         if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
             if (url.pathname === '/blocks/latest') data = { height: 5000, slot: 1000, hash: 'budget-tip' };
-            else if (url.pathname === '/blocks/budget-anchor/next') {
+            else if (url.pathname === `/blocks/${'a7'.repeat(32)}/next`) {
                 data = [{ hash: 'budget-block', slot: 201, confirmations: 21, tx_count: expireAt ? 1 : 0 }];
             } else if (url.pathname === '/blocks/budget-block/next') data = [];
             // These valid responses expose an incorrect post-deadline fallback;
             // the test must fail on the extra HTTP, not on malformed fixtures.
             else if (url.pathname === '/blocks/budget-block/txs') data = [];
-            else if (url.pathname === '/txs/budget-tx') data = { block: 'budget-block', slot: 201, block_height: 5000, asset_mint_or_burn_count: 0 };
+            else if (url.pathname === '/txs/budget-tx') data = { block: 'budget-block', slot: 201, block_height: 5000, valid_contract: true, asset_mint_or_burn_count: 0 };
             else if (url.pathname === '/txs/budget-tx/utxos') data = { inputs: [], outputs: [] };
             else if (url.pathname === '/scripts/datum/budget-datum/cbor') data = { cbor: 'd87980' };
         } else if (url.hostname.endsWith('.koios.rest')) {
@@ -76,7 +76,7 @@ const providerBoundary = (clock: { now: number }, requests: RequestRecord[], exp
 
 const assertResumable = (runtime: Awaited<ReturnType<typeof loadRuntime>>) => {
     expect(runtime.repo.getMetrics()).toEqual(expect.objectContaining({
-        currentSlot: 140, currentBlockHash: 'budget-anchor', lockLambdas: runtime.unlocked
+        currentSlot: 140, currentBlockHash: 'a7'.repeat(32), lockLambdas: runtime.unlocked
     }));
     expect([...runtime.store.getScannedBlockHashesInRange(201, 201)]).toEqual([]);
 };
@@ -171,13 +171,18 @@ it.each(['block_txs', 'tx_info'] as const)('propagates budget expiry after %s wi
 
 const rollbackPolicy = 'f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a';
 const rollbackAddress = 'addr_test1qzdzhdzf9ud8k2suzryvcdl78l3tfesnwp962vcuh99k8z834r3hjynmsy2cxpc04a6dkqxcsr29qfl7v9cmrd5mm89qfmc97q';
-const prepareRollback = async () => {
+const budgetPredecessor = 'a1'.repeat(32);
+const budgetFork = 'a2'.repeat(32);
+const budgetReplacement = 'a3'.repeat(32);
+const budgetTip = 'a4'.repeat(32);
+const prepareRollback = async (drift = false) => {
     await loadRuntime();
+    process.env.KOIOS_API_BEARER_TOKEN = 'fixture-budget-token';
     const names = Array.from({ length: 60 }, (_, i) => `rb${String(i).padStart(4, '0')}`);
     const assets = names.map(name => `000de140${Buffer.from(name).toString('hex')}`);
     const utxo: UTxOWithTxInfo = {
         id: 'rollback-budget-tx#0', tx_id: 'rollback-budget-tx', index: 0,
-        blockHash: 'orphaned-budget-block', blockNum: 1, slot: 100,
+        blockHash: drift ? budgetReplacement : budgetFork, blockNum: 4999, slot: 100,
         address: rollbackAddress, lovelace: 1_000_000,
         handles: [[rollbackPolicy, assets]], mint: [[rollbackPolicy, assets]], burn: [],
         metadata: { '721': { [rollbackPolicy]: Object.fromEntries(assets.map((hex, i) => [hex, {
@@ -187,34 +192,42 @@ const prepareRollback = async () => {
         }])) } }
     };
     repo.addUTxOsWithMintDataAndUpdateIndexes([utxo]);
-    store.recordScannedBlock(100, 'orphaned-budget-block');
+    store.recordScannedBlock(90, budgetPredecessor);
+    if (!drift) store.recordScannedBlock(100, budgetFork);
     const root = await buildAndStoreMptRootHash(store);
     expect(root).toMatch(/^[0-9a-f]{64}$/);
     const handles = names.map(name => repo.getHandle(name));
     expect(handles.map(handle => handle?.name)).toEqual(names);
-    return { names, handles, root, utxo: repo.getUTxO(utxo.id) };
+    return { names, handles, root, utxo: repo.getUTxO(utxo.id), ledger: store.listAllScannedBlocks(), assets };
 };
 const assertRollbackUnchanged = (before: Awaited<ReturnType<typeof prepareRollback>>) => {
     expect(repo.getMetrics()).toEqual(expect.objectContaining({
-        currentSlot: 140, currentBlockHash: 'budget-anchor', lockLambdas: LockedLambdaReason.UNLOCKED
+        currentSlot: 140, currentBlockHash: 'a7'.repeat(32), lockLambdas: LockedLambdaReason.UNLOCKED
     }));
     expect(before.names.map(name => repo.getHandle(name))).toEqual(before.handles);
     expect(repo.getUTxO('rollback-budget-tx#0')).toEqual(before.utxo);
     expect(store.getMptRootHash()).toBe(before.root);
-    expect([...store.getScannedBlockHashesInRange(90, 140)]).toEqual(['orphaned-budget-block']);
+    expect(store.listAllScannedBlocks()).toEqual(before.ledger);
 };
-const rollbackBoundary = (clock: { now: number }, asset: (at: number) => Promise<Response>) =>
+const rollbackBoundary = (clock: { now: number }, asset: (at: number) => Promise<Response>, driftAssets?: string[]) =>
     jest.spyOn(global, 'fetch').mockImplementation(async input => {
         const url = new URL(String(input));
         if (url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
-            if (url.pathname === '/blocks/latest') return new Response(JSON.stringify({ height: 5000, slot: 1000, hash: 'budget-tip' }));
-            if (url.pathname === '/blocks/budget-anchor/next') return new Response('[]');
-            if (url.pathname === '/blocks/2840/next') return new Response(JSON.stringify([
-                { hash: 'canonical-budget-predecessor', slot: 90, confirmations: 20, tx_count: 0 },
-                { hash: 'canonical-budget-head', slot: 140, confirmations: 19, tx_count: 0 }
-            ]));
+            if (url.pathname === '/blocks/latest') return Response.json({ height: 5001, slot: 1000, hash: budgetTip });
+            if (url.pathname === `/blocks/${'a7'.repeat(32)}/next`) return new Response('[]');
+            if (url.pathname === '/blocks/2841/next') return Response.json([
+                { hash: budgetPredecessor, height: 4998, slot: 90, confirmations: 3, tx_count: 0 },
+                { hash: budgetReplacement, height: 4999, slot: 100, confirmations: 2, tx_count: driftAssets ? 1 : 0, previous_block: budgetPredecessor },
+                { hash: driftAssets ? 'a7'.repeat(32) : 'a5'.repeat(32), height: 5000, slot: 140, confirmations: 1, tx_count: 0, previous_block: budgetReplacement },
+                { hash: budgetTip, height: 5001, slot: 1000, confirmations: 0, tx_count: 0, previous_block: driftAssets ? 'a7'.repeat(32) : 'a5'.repeat(32) }
+            ]);
         }
-        if (url.hostname.endsWith('.koios.rest') && url.pathname.endsWith('/asset_utxos')) return asset(clock.now);
+        if (url.hostname === 'preview.koios.rest') {
+            if (url.pathname.endsWith('/tip')) return Response.json([{ hash: budgetTip, abs_slot: 1000, block_no: 5001 }], { headers: { 'content-range': '0-0/1' } });
+            if (url.pathname.endsWith('/asset_utxos')) return asset(clock.now);
+            if (driftAssets && url.pathname.endsWith('/block_txs')) return Response.json([{ block_hash: budgetReplacement, tx_hash: 'a6'.repeat(32) }]);
+            if (driftAssets && url.pathname.endsWith('/tx_info')) return Response.json([{ tx_hash: 'a6'.repeat(32), assets_minted: driftAssets.map(asset_name => ({ policy_id: rollbackPolicy, asset_name })) }]);
+        }
         throw new Error(`Unexpected rollback integration request: ${url.origin}${url.pathname}`);
     });
 
@@ -255,12 +268,12 @@ it.each(['deadline', 'provider'] as const)('rollback %s stops queued assets, pre
     }
 });
 
-it('rollback drains a started asset read before lease release while stopping later admissions', async () => {
+it('periodic drift repair drains a started asset read before lease release while stopping later admissions', async () => {
     // Invariant: already-started work settles before outer cleanup; a first
     // failure cannot leave a background pool borrowing a later invocation.
     // Negative control: the old Promise.all attaches late/rejects early and
     // resolves the handler while this second real helper read is still held.
-    const before = await prepareRollback();
+    const before = await prepareRollback(true);
     const clock = { now: testEpoch };
     const realTimeout = global.setTimeout;
     clockBoundary(clock);
@@ -278,17 +291,17 @@ it('rollback drains a started asset read before lease release while stopping lat
             return new Promise<Response>(resolve => { finishSecond = resolve; });
         }
         return Promise.reject(new Error('queued asset HTTP must not start'));
-    });
+    }, before.assets);
     let delivered = false;
     const invocation = runtime.handler({} as ALBEvent, {} as Context).then(result => { delivered = true; return result; });
     try {
-        await entered;
+        await Promise.race([entered, invocation.then(() => { throw new Error('rollback completed without exercising its concurrent reads'); })]);
         await new Promise<void>(resolve => realTimeout(resolve, 100));
         expect(delivered).toBe(false);
         expect(starts).toHaveLength(2);
         expect(Number(store.redisClientCall('customCommand', ['PTTL', getApiScannerLeaseKey()]))).toBeGreaterThan(0);
     } finally {
-        finishSecond(new Response('[]'));
+        finishSecond?.(new Response('[]'));
         await invocation;
     }
     assertRollbackUnchanged(before);
@@ -296,14 +309,10 @@ it('rollback drains a started asset read before lease release while stopping lat
     const latest = () => fetch.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/blocks/latest').length;
     expect(latest()).toBe(2);
     // A fresh immediate invocation is independently admitted, not TTL recovery.
-    fetch.mockImplementation(async input => {
-        if (new URL(String(input)).pathname.endsWith('/asset_utxos')) return new Response('{}', { status: 400 });
-        const pathname = new URL(String(input)).pathname;
-        if (pathname.endsWith('/blocks/latest')) return new Response(JSON.stringify({ height: 5000, slot: 1000, hash: 'budget-tip' }));
-        if (pathname.endsWith('/blocks/budget-anchor/next')) return new Response('[]');
-        return new Response(JSON.stringify([{ hash: 'canonical-budget-head', slot: 100, confirmations: 20, tx_count: 0 }]));
-    });
+    let readmitted = false;
+    rollbackBoundary(clock, async () => { readmitted = true; return new Response('{}', { status: 400 }); }, before.assets);
     await runtime.handler({} as ALBEvent, {} as Context);
     expect(latest()).toBe(4);
+    expect(readmitted).toBe(true);
     assertRollbackUnchanged(before);
 });

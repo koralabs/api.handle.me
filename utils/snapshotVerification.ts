@@ -239,12 +239,12 @@ export const buildLabelAssetProof = async (
     };
 };
 
-export const buildAndStoreMptRootHash = async (store: RedisHandlesStore): Promise<string> => {
+export const buildAndStoreMptRootHash = async (store: RedisHandlesStore, publish = (hash: string) => store.setMptRootHash(hash)): Promise<string> => {
     const handleNames = store.getKeysFromIndex(IndexNames.HANDLE) as string[];
     const ghosts = GHOST_HANDLES[NETWORK.toLowerCase()] ?? [];
     const registryLabels = store.getAllHandleRegistryLabels?.() ?? {};
     const hash = await buildHandleSetMptRootHash(handleNames, ghosts, registryLabels);
-    store.setMptRootHash(hash);
+    publish(hash);
     return hash;
 };
 

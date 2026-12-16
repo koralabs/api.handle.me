@@ -54,6 +54,8 @@ export interface KoiosOutput {
 export interface KoiosTxInfo {
     block_hash: string;
     block_height: number;
+    tx_block_index?: number;
+    valid_contract?: boolean;
     absolute_slot: number;
     reference_inputs: any[]
     outputs: KoiosOutput[];
@@ -80,6 +82,7 @@ export interface BlockfrostBlock {
     height: number;
     slot: number;
     confirmations: number;
+    previous_block?: string;
 }
 
 export interface TxInfoWithUTxOs extends KoiosTxInfo {

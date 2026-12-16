@@ -4,6 +4,7 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
 import { getPreviewDemeterRestConfig } from './previewDemeterRestConfig';
+import { ProviderSourceProofError } from './providerSourceProofError';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -109,7 +110,7 @@ export const fetchTxList = async (block: string) => {
     return txList;
 };
 
-export const fetchKoios = async (path: string, method = 'GET', body?: string, admission?: KoiosAdmission) => {
+export const fetchKoios = async (path: string, method = 'GET', body?: string, admission?: KoiosAdmission, options?: { exactRows: true }) => {
     const url = `https://${NETWORK.toLowerCase() === 'mainnet' ? 'api' : NETWORK.toLowerCase()}.koios.rest/api/v1/${path}`;
     const koiosToken = process.env.KOIOS_API_BEARER_TOKEN?.trim();
     const headers: Record<string, string> = {
@@ -117,6 +118,10 @@ export const fetchKoios = async (path: string, method = 'GET', body?: string, ad
     };
     if (koiosToken) {
         headers.Authorization = `Bearer ${koiosToken}`;
+    }
+    if (options?.exactRows) {
+        if (!koiosToken) throw new Error('KOIOS_API_BEARER_TOKEN is required for Preview rewind');
+        headers.Prefer = 'count=exact';
     }
     const { response, headerWait } = await requestKoios(() => fetch(url, {
         method,
@@ -155,7 +160,16 @@ export const fetchKoios = async (path: string, method = 'GET', body?: string, ad
     }
 
     const responseJson = parseResponseJson();
-    observeKoiosBody(responseJson);
+    const bodyWait = observeKoiosBody(responseJson);
+    if (options?.exactRows) {
+        const wait = Math.max(headerWait ?? 0, bodyWait ?? 0);
+        if (wait > 0) throw Object.assign(new Error(`Koios ${path} requested a hold`), { status: 429, retryAfterMs: wait });
+        const range = response.headers.get('content-range');
+        if (response.status !== 200 || !Array.isArray(responseJson) ||
+            range !== (responseJson.length ? `0-${responseJson.length - 1}/${responseJson.length}` : '*/0')) {
+            throw new Error(`Koios ${path} did not prove a complete counted response`);
+        }
+    }
     return responseJson;
 };
 
@@ -291,7 +305,21 @@ export const fetchBlockfrostTxHashes = async (blockHashes: string[], admission?:
 
 export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdmission): Promise<KoiosTxInfo> => {
     const txData = await blockfrostFallbackJson(`txs/${txHash}`, admission);
+    if (txData?.hash != null && txData.hash !== txHash) {
+        throw new ProviderSourceProofError('Blockfrost transaction identity contradicts its request');
+    }
+    if (txData?.valid_contract !== true) {
+        throw new ProviderSourceProofError('Blockfrost transaction contract validity or effects are unqualified');
+    }
     const utxoData = await blockfrostFallbackJson(`txs/${txHash}/utxos`, admission);
+    if (utxoData?.hash != null && utxoData.hash !== txHash) {
+        throw new ProviderSourceProofError('Blockfrost transaction UTxO identity contradicts its request');
+    }
+    if (!Array.isArray(utxoData?.inputs) || !Array.isArray(utxoData?.outputs) ||
+        utxoData.inputs.some((input: any) => !input || (!input.collateral && !input.reference && !Array.isArray(input.amount))) ||
+        utxoData.outputs.some((output: any) => !output || (!output.collateral && !Array.isArray(output.amount)))) {
+        throw new ProviderSourceProofError('Blockfrost transaction UTxO details are incomplete');
+    }
 
     // Compute minted/burned assets from input/output difference
     const assetTotals = new Map<string, bigint>();
@@ -417,6 +445,8 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
         tx_hash: txHash,
         block_hash: txData.block ?? '',
         block_height: txData.block_height ?? 0,
+        tx_block_index: txData.index,
+        valid_contract: true,
         absolute_slot: txData.slot ?? 0,
         reference_inputs,
         outputs,
