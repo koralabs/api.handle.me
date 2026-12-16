@@ -223,7 +223,7 @@ API transition rule:
 
 ### Blockfrost-compatible transport and fallback fidelity
 
-Preview sends Blockfrost-compatible REST reads to the Demeter Preview REST port with `DEMETER_BLOCKFROST_API_KEY`, including scanner tip/gap, ancestry, and transaction fallback reads and snapshot verification. This key is independent of the Demeter UTxORPC key. Missing REST configuration fails before dispatch; Preview never falls back to hosted Blockfrost. Preprod and Mainnet continue to use their configured hosted transport.
+Preview sends Blockfrost-compatible REST reads to the Demeter Preview REST port with `DEMETER_BLOCKFROST_API_KEY`, including scanner tip/gap, ancestry, and transaction fallback reads and snapshot verification. This key is independent of the Demeter UTxORPC key. Missing REST configuration fails before dispatch; Preview never falls back to hosted Blockfrost. Preprod and Mainnet continue to use their configured hosted transport. The first successful Preview REST response per process emits the INFO event `previewDemeterRest.observed`, without credentials or request paths; this reports natural traffic and does not dispatch a probe.
 
 Compatibility REST callers share one process-lifetime limiter instance using the same parser/admission implementation as Koios, with independent provider state. Headers register directly at response receipt, body waits at body receipt, and every applicable signal is maxed. Success/exhausted and final-attempt holds bind later callers too. Existing pagination retry counts and pacing remain; no retry/fallback is added, and an unadmittable scanner wait is not retried early.
 
