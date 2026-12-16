@@ -1,6 +1,6 @@
 {
-  "commit": "fcc652149dda7a1fab06cf40c73ce5db142bd22e",
+  "commit": "23433b908ec3bd0edd289667d572fb0a9dfd272c",
   "result": "pass",
-  "command": "env NETWORK=preview npm run test:unit",
-  "at": "2026-12-13T03:44:22Z"
+  "command": "bash -c npm test && npx tsc --noEmit",
+  "at": "2026-12-16T18:38:11Z"
 }
