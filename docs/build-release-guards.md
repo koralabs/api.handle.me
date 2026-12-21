@@ -4,7 +4,7 @@
 
 The API compiler and shipped runtime previously used different dependency graphs. `build:lambda` installed an unlocked `rollup.package.json` graph inside `dist`; that manifest also advertised version 1.14.6 while the root package/lock were 1.14.8. Registry changes could therefore change a release without changing the root lock. Upstream deployment tooling also invokes a shared sibling-source fallback before installing dependencies, so the checked-out source and root lock did not necessarily describe the compiler inputs.
 
-The root-cause correction here is one dependency authority: the committed root `package.json` and npm v3 `package-lock.json`. The current lock resolves `@koralabs/kora-labs-common` to registry version 6.9.3 with integrity verification. No sibling source is accepted by the build lock guard. This does not prove that a separately fetched deployment helper is immutable or safe.
+The root-cause correction here is one dependency authority: the committed root `package.json` and npm v3 `package-lock.json`. The current lock resolves `@koralabs/kora-labs-common` to registry version 7.0.0 with integrity verification. No sibling source is accepted by the build lock guard. This does not prove that a separately fetched deployment helper is immutable or safe.
 
 ## Build contract
 
