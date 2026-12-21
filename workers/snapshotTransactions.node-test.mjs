@@ -124,3 +124,20 @@ test('scanner replacement preserves metrics and its own control lease', async ()
     assert.deepEqual(await image(args.metricsKey), [['currentBlockHash', 'original'], ['currentSlot', '10']]);
     assert.equal(await client.get(args.fence.scannerKey), 'scanner-B');
 });
+
+// Invariant: fenced enumeration returns the requested namespace and is refused once the scanner lease is lost.
+// Failure mode (stock): Glide Batch has no `scan`, so the generic Batch[cmd] path threw before any import could start.
+test('fenced SCAN enumerates the requested namespace and refuses stale ownership', async () => {
+    const args = await setup();
+    assert.equal(await claimSnapshot(client, args), true);
+    const matches = [key('data:a'), key('data:b')];
+    key('other');
+    for (const k of [...matches, `${prefix}:other`]) await client.set(k, k);
+    const scan = () => fencedSnapshotCall(client, args.fence, 'scan', ['0', { match: `${prefix}:data:*`, count: 1000 }]);
+    const [cursor, found] = await scan();
+    assert.equal(String(cursor), '0');
+    assert.deepEqual(found.map(String).sort(), [...matches].sort());
+    await peer.set(args.fence.scannerKey, 'successor');
+    await assert.rejects(scan(), /ownership fence lost/);
+    assert.equal(await client.get(args.fence.scannerKey), 'successor');
+});

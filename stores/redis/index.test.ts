@@ -3,7 +3,7 @@ import { deflateSync } from 'zlib';
 import { createHash } from 'crypto';
 import { handleEraBoundaries, ORDERED_SLOTS } from '../../config/constants';
 import { RedisHandlesStore } from './index';
-import { getApiCacheKey, getApiMetricsKey, getApiNamespaceScanPattern } from './keys';
+import { getApiCacheKey, getApiCacheTag, getApiMetricsKey, getApiNamespaceScanPattern } from './keys';
 import { Worker } from 'worker_threads';
 
 jest.mock('worker_threads', () => {
@@ -189,6 +189,26 @@ describe('RedisHandlesStore critical path tests', () => {
         expect(result).toEqual([{ name: 'alpha' }, 'ok']);
     });
 
+    it('keeps digit-only UTxO datum bytes as text on direct and batched reads', () => {
+        const store = new RedisHandlesStore();
+        const datum = '49626967706170610000';
+        const outref = `${'ab'.repeat(32)}#2`;
+        const fields = [{ field: Buffer.from('datum'), value: Buffer.from(datum) }, { field: 'index', value: '2' }];
+        const boundary = store.redisClientCall.bind(store);
+        jest.spyOn(store, 'redisClientCall').mockImplementation((cmd, ...args) => {
+            if (cmd === 'batch') return [fields];
+            if (args[0] === `${rootKey(IndexNames.UTXO)}:${outref}` && cmd === 'hgetall') {
+                const queued = (RedisHandlesStore as unknown as { _pipeline?: unknown })._pipeline !== undefined;
+                if (!queued) return fields;
+            }
+            return boundary(cmd, ...args);
+        });
+        const expected = { datum, index: 2 };
+        expect(store.getHashFromIndex(IndexNames.UTXO, outref)).toEqual(expected);
+        expect(store.pipeline(() => store.getHashFromIndex(IndexNames.UTXO, outref))).toEqual([expected]);
+        // Deleting the typed datum path returns a JSON number and makes both assertions fail.
+    });
+
     it('repopulates indexes from stored UTxOs', () => {
         const store = new RedisHandlesStore();
         jest.spyOn(store as any, 'redisClientCall').mockImplementation((cmd: any) => {
@@ -295,6 +315,7 @@ describe('RedisHandlesStore critical path tests', () => {
             const [cmd] = args as [string];
             if (cmd === 'scan') return ['0', []];
             if (cmd === 'snapshotClaim') return true;
+            if (cmd === 'snapshotPublish') return 1;
             return undefined;
         });
 
@@ -358,7 +379,9 @@ describe('RedisHandlesStore critical path tests', () => {
                 utxoSchemaVersion: 1
             })
         );
-        expect(redisSpy).toHaveBeenCalledWith('scan', '0', { match: getApiNamespaceScanPattern(), count: 1000 });
+        // Replay targets staging only; the live namespace is replaced by the single fenced publish, never cleared in place.
+        expect(redisSpy).not.toHaveBeenCalledWith('scan', '0', { match: getApiNamespaceScanPattern(), count: 1000 });
+        expect(redisSpy).toHaveBeenCalledWith('snapshotPublish', expect.objectContaining({ liveTag: getApiCacheTag(), stageTag: expect.stringContaining('stage:') }));
         expect(redisSpy).not.toHaveBeenCalledWith('flushdb');
     });
 
@@ -544,7 +567,7 @@ describe('RedisHandlesStore critical path tests', () => {
 
     // Invariant: exact compressed-byte digest + schema/hash/cursors resume without clearing.
     // Negative control below changes only the digest; accepting it must fail before replay.
-    it('tryPopulateFromS3UTxOs resumes in-place when progress marker matches snapshot', async () => {
+    it('tryPopulateFromS3UTxOs replays a matching progress marker from the start into staging', async () => {
         const store = new RedisHandlesStore();
         let snapshotDigest = '';
         const delCalls: any[] = [];
@@ -558,6 +581,7 @@ describe('RedisHandlesStore critical path tests', () => {
             if (cmd === 'del') { delCalls.push(args); return 1; }
             if (cmd === 'scan') { scanCalls.push(args); return ['0', []]; }
             if (cmd === 'snapshotClaim') return true;
+            if (cmd === 'snapshotPublish') return 1;
             return undefined;
         });
         jest.spyOn(store, 'getUTxOSchemaVersion').mockReturnValue(1);
@@ -601,12 +625,11 @@ describe('RedisHandlesStore critical path tests', () => {
         expect(addUtxo).toHaveBeenCalledWith(snapshot.utxos[0]);
         expect(updateHandleIndexes).toHaveBeenCalledWith(snapshot.utxos[0],
             new Map(Object.entries(snapshot.mintingData)), expect.any(Map), expect.any(Map));
-        expect(delCalls).toEqual([['del', [rootKey('snapshot_loader:progress')]]]);
-        expect(scanCalls).toEqual([]);
-        expect(redisSpy).not.toHaveBeenCalledWith('sadd', expect.anything(), expect.anything());
-        expect(redisSpy).toHaveBeenCalledWith('hset', rootKey('snapshot_loader:progress'), {
-            mdIdx: '1', utxoIdx: '1', utxoSchemaVersion: '1', snapshotHash, snapshotDigest
-        });
+        // The marker is only validated and removed by the publish script; replay starts at chunk 0 and never writes live progress.
+        expect(delCalls).toEqual([]);
+        expect(scanCalls.map(call => call[2].match)).toEqual([expect.stringContaining('stage:')]);
+        expect(redisSpy).not.toHaveBeenCalledWith('hset', rootKey('snapshot_loader:progress'), expect.anything());
+        expect(redisSpy).toHaveBeenCalledWith('snapshotPublish', expect.objectContaining({ originalProgress: expect.objectContaining({ mdIdx: '1' }) }));
     });
 
     it('getStartingPoint uses snapshot path when schema/version requires refresh', async () => {

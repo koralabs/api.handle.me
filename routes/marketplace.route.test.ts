@@ -1,69 +1,12 @@
-import { AssetNameLabel, bech32AddressFromHashes, blake2b, buildHolderInfo, IApiStore, IndexNames, NETWORK, StoredHandle, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
-import { encodeJsonToDatum } from '@koralabs/kora-labs-common/utils/cbor';
+import { AssetNameLabel, bech32AddressFromHashes, buildHolderInfo, IApiStore, IndexNames, StoredHandle, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import request from 'supertest';
 import App from '../app';
+import { datumWith, listingAddress, marketplaceFixture, oldListingAddress, owner, payoutAddress, policy, seller, sellerEnterprise, sellerStake, stake, testnet, validator } from '../tests/fixtures/marketplace';
 
-const testnet = NETWORK.toLowerCase() !== 'mainnet';
-const policy = 'f0'.repeat(28);
-const owner = 'aa'.repeat(28);
-const stake = 'bb'.repeat(28);
-const otherStake = 'cc'.repeat(28);
-const validator = blake2b(Buffer.from('024e4d1001', 'hex'), 28);
-const oldValidator = blake2b(Buffer.from('024e4d1002', 'hex'), 28);
-const seller = bech32AddressFromHashes(owner, 'key', stake, 'key', 'addr', testnet);
-const sellerStake = buildHolderInfo(seller).address;
-const sellerEnterprise = bech32AddressFromHashes(owner, 'key', '', 'key', 'addr', testnet);
-const payoutAddress = bech32AddressFromHashes(owner, 'key', stake, 'key', 'addr', testnet);
-const listingAddress = bech32AddressFromHashes(validator, 'script', stake, 'key', 'addr', testnet);
-const oldListingAddress = bech32AddressFromHashes(oldValidator, 'script', otherStake, 'key', 'addr', testnet);
-
-// A storage-boundary fake: route, controller, script discovery, repository, and CBOR are real.
-class MemoryStore {
-    public hashes = new Map<string, unknown>();
-    public sets = new Map<string, Set<string>>();
-    public metrics = { lastSlot: 1000, currentSlot: 1000 };
-    public key(index: IndexNames, key: string | number) { return `${index}:${key}`; }
-    public getHashFromIndex(index: IndexNames, key: string) { return structuredClone(this.hashes.get(this.key(index, key))); }
-    public getValuesFromIndexedSet(index: IndexNames, key: string) { return this.sets.get(this.key(index, key)); }
-    public getMetrics() { return this.metrics; }
-    public put(index: IndexNames, key: string, value: unknown) { this.hashes.set(this.key(index, key), value); }
-    public add(index: IndexNames, key: string, value: string) {
-        const values = this.sets.get(this.key(index, key)) ?? new Set<string>();
-        values.add(value);
-        this.sets.set(this.key(index, key), values);
-    }
-}
-
-const addressData = {
-    constructor_0: [
-        { constructor_0: [`0x${owner}`] },
-        { constructor_0: [{ constructor_0: [{ constructor_0: [`0x${stake}`] }] }] }
-    ]
-};
-const datumWith = (amounts: number[] = [3_000_000, 2_000_000], ownerHash = owner, constructor = 'constructor_0') =>
-    encodeJsonToDatum({ [constructor]: [amounts.map((amount) => ({ constructor_0: [structuredClone(addressData), amount] })), `0x${ownerHash}`] }, { defaultToText: false });
-
-let store: MemoryStore;
+let store: ReturnType<typeof marketplaceFixture>['store'];
+let addListing: ReturnType<typeof marketplaceFixture>['addListing'];
 let app: App;
 let listingDatum: string;
-
-const addScript = (name: string, cbor?: string, type = 'plutus_v2') => {
-    store.add(IndexNames.SUBHANDLE, 'handlecontract', name);
-    store.put(IndexNames.HANDLE, name, {
-        name, hex: Buffer.from(name).toString('hex'), holder: sellerStake,
-        resolved_addresses: { ada: seller }, script: cbor ? { cbor, type } : undefined
-    });
-};
-const addListing = (name: string, address = listingAddress, datum = listingDatum, label: string = AssetNameLabel.LBL_222, hash = validator) => {
-    const hex = `${label}${Buffer.from(name).toString('hex')}`;
-    const id = `${name}#0`;
-    store.put(IndexNames.HANDLE, name, { name, hex, policy, utxo: id, holder: sellerStake } as StoredHandle);
-    store.put(IndexNames.UTXO, id, {
-        id, tx_id: name, index: 0, slot: 900, blockHash: 'block', blockNum: 1,
-        address, lovelace: 2_000_000, datum, handles: [[policy, [hex]]], mint: [], metadata: {}
-    } as UTxOWithTxInfo);
-    store.add(IndexNames.PAYMENT_KEY_HASH, hash, name);
-};
 
 describe('GET /marketplace/listings', () => {
     beforeAll(async () => {
@@ -72,21 +15,19 @@ describe('GET /marketplace/listings', () => {
         await app.initialize();
     });
     beforeEach(() => {
-        store = new MemoryStore();
+        ({ store, addListing } = marketplaceFixture(listingDatum));
         app.getServer().set('registry', { handlesStore: function () { return store as unknown as IApiStore; } });
-        addScript('mkpl1@handlecontract', '4e4d1001');
-        addScript('mkpl2@handlecontract', '4e4d1002');
-        addScript('mkpl3@handlecontract');
-        addScript('pers1@handlecontract', '4e4d1003');
-        addListing('zebra', oldListingAddress, listingDatum, AssetNameLabel.LBL_222, oldValidator);
-        addListing('alpha');
     });
     afterEach(() => jest.restoreAllMocks());
 
     // Feature: the BFF receives real listing fields across deployed versions in stable order.
     // Failure: missing route, enterprise-only address lookup, or incorrect payout sums lose listings.
     // Negative control: replacing validator payment-hash lookup with full-address lookup loses both fixtures.
-    it('discovers the route and returns complete listing records without network reads', async () => {
+    // Removing the image projection loses alpha's artwork; returning an empty URL adds a field to zebra.
+    it('returns listing records and optional indexed artwork without network reads', async () => {
+        const alpha = store.getHashFromIndex(IndexNames.HANDLE, 'alpha') as StoredHandle;
+        const image = 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3ud5x3q5w5ov5i2zybtqvhtcm';
+        store.put(IndexNames.HANDLE, 'alpha', { ...alpha, image });
         const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('network forbidden'));
         const res = await request(app.getServer()).get('/marketplace/listings');
         expect(res.status).toBe(200);
@@ -95,10 +36,11 @@ describe('GET /marketplace/listings', () => {
         expect(res.body[0]).toEqual({
             assetName: 'alpha', assetNameHex: `${AssetNameLabel.LBL_222}${Buffer.from('alpha').toString('hex')}`,
             assetLabel: AssetNameLabel.LBL_222, policyId: policy, holder: sellerStake,
-            payoutAddress, price: 5_000_000, slotNumber: 900,
+            payoutAddress, price: 5_000_000, slotNumber: 900, image,
             utxo: { id: 'alpha#0', tx_id: 'alpha', index: 0, slot: 900, blockHash: 'block', blockNum: 1,
                 address: listingAddress, lovelace: 2_000_000, datum: listingDatum }
         });
+        expect(res.body[1]).not.toHaveProperty('image');
         expect(fetch).not.toHaveBeenCalled();
     });
 

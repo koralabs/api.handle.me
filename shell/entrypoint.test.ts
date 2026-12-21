@@ -29,7 +29,8 @@ describe('container entrypoint', () => {
             const cardanoNodePath = path.join(binDir, 'cardano-node');
             writeExecutable(
                 cardanoNodePath,
-                '#!/usr/bin/env bash\ntrap "exit 0" INT TERM\nparent=$PPID\nwhile kill -0 "$parent" 2>/dev/null; do sleep 0.1; done\n'
+                // Bash background jobs inherit ignored SIGINT; use a process that can install the handler the real node has.
+                `#!${process.execPath}\nprocess.on('SIGINT', () => process.exit(0));\nsetTimeout(() => process.exit(0), 3000);\n`
             );
 
             const env: NodeJS.ProcessEnv = {
