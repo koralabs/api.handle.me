@@ -11,7 +11,7 @@ const rateLimiterMiddleware = rateLimit({
     skip: (req) => {
         if (!RATE_LIMITER_ENABLED) return true;
         const apiHeader = req.header('api-key');
-        return !!apiHeader && WHITELISTED_API_KEYS.includes(apiHeader);
+        return !!apiHeader && WHITELISTED_API_KEYS.split(',').map((key) => key.trim()).filter(Boolean).includes(apiHeader);
     },
     handler: (_req, _res, next) => next(ApiError.rateLimited())
 });
