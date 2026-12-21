@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { AssetNameLabel, bech32AddressFromHashes, blake2b, buildHolderInfo, IndexNames, NETWORK, StoredHandle, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import { encodeJsonToDatum } from '@koralabs/kora-labs-common/utils/cbor';
 
@@ -41,6 +42,8 @@ const addressData = {
 export const datumWith = (amounts: number[] = [3_000_000, 2_000_000], ownerHash = owner, constructor = 'constructor_0') =>
     encodeJsonToDatum({ [constructor]: [amounts.map((amount) => ({ constructor_0: [structuredClone(addressData), amount] })), `0x${ownerHash}`] }, { defaultToText: false });
 
+export const listingTxId = (name: string) => createHash('sha256').update(`marketplace-fixture:${name}`).digest('hex');
+
 export function marketplaceFixture(listingDatum: string, image?: string) {
     const store = new MemoryStore();
     const addScript = (name: string, cbor?: string, type = 'plutus_v2') => {
@@ -52,10 +55,11 @@ export function marketplaceFixture(listingDatum: string, image?: string) {
     };
     const addListing = (name: string, address = listingAddress, datum = listingDatum, label: string = AssetNameLabel.LBL_222, hash = validator, artwork?: string) => {
         const hex = `${label}${Buffer.from(name).toString('hex')}`;
-        const id = `${name}#0`;
+        const txId = listingTxId(name);
+        const id = `${txId}#0`;
         store.put(IndexNames.HANDLE, name, { name, hex, policy, utxo: id, holder: sellerStake, image: artwork } as StoredHandle);
         store.put(IndexNames.UTXO, id, {
-            id, tx_id: name, index: 0, slot: 900, blockHash: 'block', blockNum: 1,
+            id, tx_id: txId, index: 0, slot: 900, blockHash: 'block', blockNum: 1,
             address, lovelace: 2_000_000, datum, handles: [[policy, [hex]]], mint: [], metadata: {}
         } as UTxOWithTxInfo);
         store.add(IndexNames.PAYMENT_KEY_HASH, hash, name);
