@@ -238,7 +238,7 @@ export class HandlesRepository {
             return { searchTotal, handles };
         }
 
-        let handles: StoredHandle[] = [];
+        let handles: StoredHandle[];
         // The ['|empty|'] is important for `AND` searches here and indicates 
         // that we couldn't find any results for one of the search terms
         // When intersected with all other results, ['|empty|'] ensures empty result set
@@ -331,7 +331,7 @@ export class HandlesRepository {
         if (pagination?.slotNumber) {
             const {firstSlot, lastSlot, handleCount} = this.store.getMetrics();
             const handleNamesInSlotRage: string[] = [];
-            let result: string[] = [];
+            let result: string[];
             let iterations = 0;
             while (handleNamesInSlotRage.length < handleCount! && handleNamesInSlotRage.length < (pagination?.handlesPerPage || 100)) {
                 iterations++;
@@ -977,7 +977,7 @@ export class HandlesRepository {
             handle.holder_type = holderInfo.type;
         }
 
-        let holderHandles: Set<string> = new Set<string>();
+        let holderHandles: Set<string>;
 
         if(holders) {
             holderHandles = holders?.get(handle.holder) ?? new Set<string>();
@@ -1025,7 +1025,7 @@ export class HandlesRepository {
                 const mintIndexValue = mintingData?.get(name) 
                                             ?? Array.from(this.store.getValuesFromIndexedSet(IndexNames.MINT, name) 
                                             ?? new Set<string>())
-                                        .map<MintingData>(md => JSON.parse(md));
+                                                .map<MintingData>(md => JSON.parse(md));
                 const firstMintingData = Array.from(mintIndexValue).sort((a, b) => a.created_slot - b.created_slot)[0]
 
                 // mintingData from the index should never be undefined.
