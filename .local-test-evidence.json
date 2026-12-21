@@ -1,6 +1,6 @@
 {
-  "commit": "051bbbf80d058204a4020964eb8dc813d07b80f0",
+  "commit": "6b849a6a8ca0ccf03aacb3b2f04b120b5a93c966",
   "result": "pass",
-  "command": "NETWORK=preview ./.github/scripts/test-deploy-env-guard.sh && npm run test:unit && npm run test:e2e && ./node_modules/.bin/tsc --noEmit && npm_config_offline=true npm_config_audit=false npm_config_fund=false npm run build:lambda",
-  "at": "2026-12-21T20:53:10Z"
+  "command": "NETWORK=preview ./.github/scripts/test-deploy-env-guard.sh && ./node_modules/.bin/eslint --max-warnings=0 . && npm run test:unit && npm run test:e2e && ./node_modules/.bin/tsc --noEmit",
+  "at": "2026-12-21T20:50:17Z"
 }

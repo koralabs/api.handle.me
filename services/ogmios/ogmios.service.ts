@@ -31,7 +31,6 @@ class OgmiosService {
         let resumedPoint = firstStartingPoint;
         let admittingRecovery = false;
 
-        // eslint-disable-next-line no-constant-condition
         while (true) {
             try {
                 if (!this.client) {
@@ -60,14 +59,10 @@ class OgmiosService {
                         // If error, try the other file's starting point
                         if (error.code === 1000) {
                             if (secondStartingPoint) {
-                                try {
-                                    await this._resume(secondStartingPoint);
-                                    resumedPoint = secondStartingPoint;
-                                    break;
-                                } catch (error: any) {
-                                    // An invalid intersection is not permission to erase the original cache.
-                                    throw error;
-                                }
+                                // Errors propagate: an invalid intersection is not permission to erase the original cache.
+                                await this._resume(secondStartingPoint);
+                                resumedPoint = secondStartingPoint;
+                                break;
                             }
                         }
                     }
@@ -270,8 +265,8 @@ class OgmiosService {
                             const raw = `${o?.script?.language ?? ''}`.toLowerCase().replace(':', '_');
                             const normalized = raw === 'plutus_v1' || raw === 'plutusv1' ? 'plutus_v1'
                                 : raw === 'plutus_v2' || raw === 'plutusv2' ? 'plutus_v2'
-                                : raw === 'plutus_v3' || raw === 'plutusv3' ? 'plutus_v3'
-                                : null;
+                                    : raw === 'plutus_v3' || raw === 'plutusv3' ? 'plutus_v3'
+                                        : null;
                             if (!normalized) {
                                 throw new Error(
                                     `ogmios script at ${txId}#${i} has unrecognized language ${JSON.stringify(o?.script?.language)} — refusing to store; downstream hash compute would fall back to PlutusV2 and produce the wrong scriptAddress`

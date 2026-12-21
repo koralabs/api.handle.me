@@ -139,7 +139,7 @@ export const fetchKoios = async (path: string, method = 'GET', body?: string, ad
     };
 
     if (!response.ok) {
-        let responseJson: any = null;
+        let responseJson: any;
         try {
             responseJson = parseResponseJson();
         } catch {
@@ -399,7 +399,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
         .map((i: any) => ({ tx_hash: i.tx_hash, tx_index: i.output_index }));
 
     // Fetch metadata only if assets were minted/burned (721 metadata only exists for mints)
-    let metadata: KoiosTxInfo['metadata'] = {};
+    const metadata: KoiosTxInfo['metadata'] = {};
     if (txData.asset_mint_or_burn_count > 0) {
         try {
             const metadataArray = await blockfrostFallbackJson(`txs/${txHash}/metadata`, admission);

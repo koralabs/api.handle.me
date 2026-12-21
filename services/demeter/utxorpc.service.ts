@@ -191,7 +191,6 @@ export const consumeCompleteDemeterBlocks = async (
             }
             await onBlock(pending);
             lastCommittedHeight = pending.ref.height;
-            pending = undefined;
             seenTxs.clear();
         } else if (lastCommittedHeight !== undefined && ref.height !== lastCommittedHeight + 1) {
             throw new Error(`Demeter block stream skipped height ${lastCommittedHeight + 1}; saw ${ref.height}`);
