@@ -1,6 +1,6 @@
 import './tests/network-guard.cjs';
-import dotenv from "dotenv";
-dotenv.config({ path: ".env" });
+import dotenv from 'dotenv';
+dotenv.config({ path: '.env' });
 
 process.env.API_TEST_MODE = 'unit';
 process.env.NODE_ENV = 'test';

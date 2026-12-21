@@ -1,4 +1,4 @@
-import { MINTING_SERVICE_URL } from "../config/constants";
+import { MINTING_SERVICE_URL } from '../config/constants';
 
 /*********************************************
  * Used by api.handle.me for SubHandle mints
