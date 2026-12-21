@@ -1056,9 +1056,19 @@ describe('Scanner lambda unit tests', () => {
             .mockReturnValueOnce({ currentBlockHash: 'start_hash', currentSlot: 100, lockLambdas: LockedLambdaReason.UNLOCKED })
             .mockReturnValue({ currentBlockHash: 'later_hash', currentSlot: 110, lockLambdas: LockedLambdaReason.SCANNING });
         store.getKeysFromIndex.mockReturnValue(['only-handle']);
-        mockedHelpers.fetchPaginatedResults.mockRejectedValue(new Error('non-retriable scan explosion'));
+        const failure = new Error('non-retriable scan explosion');
+        mockedHelpers.fetchPaginatedResults.mockRejectedValue(failure);
 
-        await expect(scannerModule.Internal.scan()).rejects.toThrow('non-retriable scan explosion');
+        // The scanner must propagate the original failure for the entrypoint to report once.
+        // The previous scanner catch emitted its own general alert before rethrowing.
+        const stderr = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            await expect(scannerModule.Internal.scan()).rejects.toBe(failure);
+            expect(stderr.mock.calls.map(([line]) => String(line))
+                .filter(line => /"event"\s*:\s*"scannerLambda\.error"/.test(line))).toEqual([]);
+        } finally {
+            stderr.mockRestore();
+        }
 
         expect(store.setMptRootHash).toHaveBeenCalledTimes(1);
         expect(store.setMptRootHash.mock.calls[0][0]).toMatch(/^[0-9a-f]{64}$/);
