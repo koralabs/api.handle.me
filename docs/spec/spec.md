@@ -166,7 +166,7 @@ API transition rule:
 ## Rate Limiting and API Keys
 - The app can optionally enable a request rate limiter via `RATE_LIMITER_ENABLED=true`.
 - When enabled, default policy is `5` requests per `1000ms`.
-- Requests with an `api-key` header present in `WHITELISTED_API_KEYS` bypass the limiter.
+- When the limiter is enabled, an `api-key` header bypasses it only when it matches a complete entry in the comma-separated `WHITELISTED_API_KEYS` list. Whitespace surrounding configured entries is ignored.
 - This is not authentication; the API does not require an `api-key` for access by default.
 
 ## Runtime Entrypoints

@@ -1,5 +1,11 @@
 # Scanner Recovery Runbook
 
+## 2026-11-07 Mainnet ownership incident — completed
+
+An operator-authorized recovery corrected 65 stale ownership records on both SFO and RDM. Fresh chain reads identified 31 canonical outputs behind the scanner cursor. The repair reconciled UTxOs, ownership, indexes and holder counts and preserved an already-correct sibling sharing a stale record. The MPT root was unchanged. Three stale legacy asset identities had been corrected earlier in the incident.
+
+The correction checked the affected records and indexes against captured pre-change values and refused repeat or conflicting writes. Read-back on both boxes verified the resulting records. This was incident-specific recovery, not a root-cause fix or a generic recovery procedure: the historical scanner or storage failure that allowed the divergence remains unproven. Do not restore old index records over newer writes. The archived incident details are in Mainnet commit `0774bc414eff53e57fbd01ba466ee1dd5f90aa3d`.
+
 ## Symptoms and Recovery Procedures
 
 ### Symptom: API returns `status: storage_behind` and slot not advancing
