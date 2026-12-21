@@ -11,7 +11,7 @@ import { getHandleNameFromAssetName } from '../../services/ogmios/utils';
 import { canonicalJsonStringify } from '../../utils/helpers';
 import { getSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { validateSnapshot } from '../../utils/verifiedSnapshot';
-import { getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey } from './keys';
+import { getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey, getApiStagingScanPattern, getApiStagingTag, withSnapshotStage } from './keys';
 
 // const glideClient = await GlideClient.createClient({
 //       addresses: [{ host: 'https://localhost', port: 6379 }],
@@ -262,45 +262,54 @@ export class RedisHandlesStore implements IApiStore {
         });
         if (!admitted) throw new Error('Snapshot original image or ownership changed; original cache preserved');
         this.snapshotFence = fence;
-        const writeProgress = () => this.redisClientCall('hset', progressKey, {
-            mdIdx: String(mdIdx), utxoIdx: String(utxoIdx), utxoSchemaVersion: String(currentUTxOSchemaVersion),
-            snapshotHash: id, snapshotDigest: digest
-        });
+        const stageTag = getApiStagingTag(owner);
+        const importedMetrics = { utxoSchemaVersion: currentUTxOSchemaVersion, indexSchemaVersion: this.getIndexSchemaVersion(), currentBlockHash: id, currentSlot: slot, startTimestamp: Date.now() };
         try {
             if (snapshot) {
-                if (!existing) {
-                    this.clearNamespace();
-                    writeProgress();
-                }
-                for (; mdIdx < mintingChunks.length;) {
-                    this.pipeline(() => {
-                        for (const [handle, entries] of mintingChunks[mdIdx]) {
-                            for (const md of entries) this.addValueToIndexedSet(IndexNames.MINT, handle, canonicalJsonStringify(md));
-                        }
-                    });
-                    mdIdx++;
-                    writeProgress();
-                }
-                const handles = new Map<string, StoredHandle>();
-                const holders = new Map<string, HolderHandleNames>();
-                const mintData = new Map(Object.entries(snapshot.mintingData));
-                for (; utxoIdx < utxoChunks.length;) {
-                    this.pipeline(() => {
-                        for (const utxo of utxoChunks[utxoIdx]) {
-                            utxoFunctions[UTxOFunctionName.ADD_UTXO](utxo);
-                            utxoFunctions[UTxOFunctionName.UPDATE_HANDLE_INDEXES](utxo, mintData, handles, holders);
-                        }
-                    });
-                    utxoIdx++;
-                    writeProgress();
-                }
-                for (const blocks of chunk(snapshot.scannedBlocks ?? [], MAX_SETS_PER_PIPE)) this.addScannedBlocks(blocks);
+                // A progress marker describes in-place writes, never a staged prefix: always replay from the start into staging.
+                // Anything under the staging prefix is residue of a dead run (we hold the scanner lease), so clear it first.
+                this.clearStage();
+                withSnapshotStage(owner, () => {
+                    for (const entries of mintingChunks) {
+                        this.pipeline(() => {
+                            for (const [handle, mints] of entries) {
+                                for (const md of mints) this.addValueToIndexedSet(IndexNames.MINT, handle, canonicalJsonStringify(md));
+                            }
+                        });
+                    }
+                    const handles = new Map<string, StoredHandle>();
+                    const holders = new Map<string, HolderHandleNames>();
+                    const mintData = new Map(Object.entries(snapshot.mintingData));
+                    for (const utxos of utxoChunks) {
+                        this.pipeline(() => {
+                            for (const utxo of utxos) {
+                                utxoFunctions[UTxOFunctionName.ADD_UTXO](utxo);
+                                utxoFunctions[UTxOFunctionName.UPDATE_HANDLE_INDEXES](utxo, mintData, handles, holders);
+                            }
+                        });
+                    }
+                    for (const blocks of chunk(snapshot.scannedBlocks ?? [], MAX_SETS_PER_PIPE)) this.addScannedBlocks(blocks);
+                    this.setMetrics(importedMetrics);
+                });
+                // One fenced server script re-checks both owners and the unchanged original image, then swaps staging into place.
+                const published = this.redisClientCall('snapshotPublish', {
+                    liveTag: getApiCacheTag(), stageTag, liveRoots: this.snapshotDataRoots(), originalMetrics, originalProgress
+                });
+                if (published === 0) throw new Error('Snapshot ownership fence lost before publication; original cache preserved');
+                if (published !== 1) throw new Error('Snapshot original image changed or staging incomplete; original cache preserved');
+            } else {
+                // Fresh 404 admission proved there is no data to replace; this single metrics write is already fenced.
+                this.setMetrics(importedMetrics);
+                this.redisClientCall('del', [progressKey]);
             }
-            this.setMetrics({ utxoSchemaVersion: currentUTxOSchemaVersion, indexSchemaVersion: this.getIndexSchemaVersion(), currentBlockHash: id, currentSlot: slot, startTimestamp: Date.now() });
-            this.redisClientCall('del', [progressKey]);
         } finally {
             this.snapshotFence = undefined;
-            this.redisClientCall('snapshotRelease', fence);
+            try {
+                // Staging is private to this owner's prefix, so dropping it after losing the lease cannot touch a successor.
+                if (snapshot) this.redisClientCall('snapshotDropStage', stageTag);
+            } finally {
+                this.redisClientCall('snapshotRelease', fence);
+            }
         }
         const endTime = Date.now();
         const pad = (num: number) => num.toString().padStart(2, '0');
@@ -642,6 +651,16 @@ export class RedisHandlesStore implements IApiStore {
             getApiMptRootHashKey(), getApiRegistryLabelsKey(), getApiScannedBlocksKey()];
     }
 
+    // Fenced clear of every staging prefix (dead runs included); only called while holding the loader and scanner leases.
+    private clearStage() {
+        let cursor = '0';
+        do {
+            const [nextCursor, keys] = (this.redisClientCall('scan', cursor, { match: getApiStagingScanPattern(), count: 1000 })) as [string, string[]];
+            cursor = nextCursor;
+            if (keys?.length > 0) this.redisClientCall('del', keys);
+        } while (cursor !== '0');
+    }
+
     private clearNamespace() {
         let cursor = '0';
         do {
@@ -703,7 +722,9 @@ export class RedisHandlesStore implements IApiStore {
             if (value.toString() == `${key}:${field}`) result[field] = this.rehydrateObjectFromCache(`${key}:${field}`);
             else {
                 try {
-                    if (['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
+                    // Inline datum bytes are hex strings, even when every nibble is a decimal digit.
+                    const utxoDatum = field === 'datum' && key.startsWith(`${getApiIndexRootKey(IndexNames.UTXO)}:`);
+                    if (utxoDatum || ['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
                     else result[field] = JSON.parse(value.toString()); // This covers object, array, boolean, number
                 } catch {
                     result[field] = value.toString();

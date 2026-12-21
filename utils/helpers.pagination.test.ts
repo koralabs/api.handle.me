@@ -3,7 +3,7 @@ jest.mock('@koralabs/kora-labs-common', () => ({
     delay: jest.fn().mockResolvedValue(undefined)
 }));
 
-import { Logger, NETWORK } from '@koralabs/kora-labs-common';
+import { Logger } from '@koralabs/kora-labs-common';
 import { blockfrostApiCall, fetchPaginatedResults, fetchTxList } from './helpers';
 
 const jsonResponse = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -26,24 +26,86 @@ describe('helpers pagination tests', () => {
         jest.restoreAllMocks();
     });
 
-    it('blockfrostApiCall should call expected endpoint and headers', async () => {
+    it('fetches a Preview tip through Demeter using its own port key, never the hosted key', async () => {
         process.env.BLOCKFROST_API_KEY = 'test-key';
-        const fetchMock = jest.fn().mockResolvedValue(jsonResponse({}));
+        const tip = { slot: 42, height: 3, hash: 'a'.repeat(64) };
+        const fetchMock = jest.fn().mockResolvedValue(jsonResponse(tip));
         global.fetch = fetchMock as any;
 
-        await blockfrostApiCall('blocks/latest');
+        const response = await blockfrostApiCall('blocks/latest');
+        await expect(response.json()).resolves.toEqual(tip);
 
         expect(fetchMock).toHaveBeenCalledWith(
-            `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/blocks/latest`,
+            'https://cardano-preview.blockfrost-m1.dmtr.host/blocks/latest',
             {
                 headers: {
-                    project_id: 'test-key',
+                    'dmtr-api-key': 'fixture-preview-demeter',
                     'Content-Type': 'application/json'
                 },
                 redirect: 'manual',
                 signal: expect.anything()
             }
         );
+    });
+
+    // Invariant: actual successful Preview REST use emits one non-secret operational breadcrumb per process.
+    // Failure caught: missing telemetry, logging failed requests as successes, or logging once per request.
+    // Negative control: removing the response.ok guard logs the failed call and fails the intermediate assertion.
+    it('logs one Preview Demeter success only after a successful response', async () => {
+        let call!: typeof blockfrostApiCall;
+        let logger!: typeof Logger;
+        jest.isolateModules(() => {
+            call = jest.requireActual('./helpers').blockfrostApiCall;
+            logger = jest.requireMock('@koralabs/kora-labs-common').Logger;
+        });
+        const log = jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+        global.fetch = jest.fn().mockResolvedValueOnce(jsonResponse({}, 500)).mockResolvedValue(jsonResponse({ slot: 42 })) as any;
+        await call('blocks/latest');
+        expect(log).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'previewDemeterRest.observed' }));
+        await call('blocks/latest');
+        await call('blocks/latest');
+        const events = log.mock.calls.map(([entry]) => entry).filter((entry) => typeof entry !== 'string' && entry.event === 'previewDemeterRest.observed');
+        expect(events).toEqual([expect.objectContaining({ message: 'Preview chain REST request succeeded via Demeter' })]);
+    });
+
+    // Invariant: the Preview breadcrumb does not change or report Preprod and Mainnet traffic.
+    // Failure caught: using the Preview port or emitting its event for another network.
+    // Negative control: removing the Demeter condition records the event and fails the assertion.
+    it.each(['preprod', 'mainnet'])('leaves %s routing and Preview telemetry unchanged', async (network) => {
+        const priorNetwork = process.env.NETWORK;
+        process.env.NETWORK = network;
+        const common = jest.requireMock('@koralabs/kora-labs-common');
+        jest.replaceProperty(common, 'NETWORK', network.toUpperCase());
+        try {
+            let call!: typeof blockfrostApiCall;
+            let logger!: typeof Logger;
+            jest.isolateModules(() => {
+                call = jest.requireActual('./helpers').blockfrostApiCall;
+                logger = jest.requireMock('@koralabs/kora-labs-common').Logger;
+            });
+            const log = jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+            const wire = jest.fn().mockResolvedValue(jsonResponse({ slot: 42 }));
+            global.fetch = wire as any;
+            await call('blocks/latest');
+            expect(wire.mock.calls[0][0]).toBe(`https://cardano-${network}.blockfrost.io/api/v0/blocks/latest`);
+            expect(log).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'previewDemeterRest.observed' }));
+        } finally {
+            if (priorNetwork === undefined) delete process.env.NETWORK;
+            else process.env.NETWORK = priorNetwork;
+        }
+    });
+
+    it('refuses Preview compatibility reads when only a hosted key is configured', async () => {
+        const demeterKey = process.env.DEMETER_BLOCKFROST_API_KEY;
+        delete process.env.DEMETER_BLOCKFROST_API_KEY;
+        process.env.BLOCKFROST_API_KEY = 'hosted-must-not-be-used';
+        global.fetch = jest.fn().mockRejectedValue(new Error('unexpected fallback'));
+        try {
+            await expect(blockfrostApiCall('blocks/latest')).rejects.toThrow('DEMETER_BLOCKFROST_API_KEY is required for Preview');
+            expect(global.fetch).not.toHaveBeenCalled();
+        } finally {
+            process.env.DEMETER_BLOCKFROST_API_KEY = demeterKey;
+        }
     });
 
     it('fetchPaginatedResults should return empty list on 404', async () => {
@@ -220,7 +282,7 @@ describe('helpers pagination tests', () => {
         const txHashes = ['tx-hash-1'];
         const txInfoResponse = [{ tx_hash: 'tx-hash-1', outputs: [], assets_minted: [] }];
         const fetchMock = jest.fn().mockImplementation(async (url: string) => {
-            if (url.includes('blockfrost.io')) {
+            if (new URL(url).hostname === 'cardano-preview.blockfrost-m1.dmtr.host') {
                 return jsonResponse(txHashes);
             }
 

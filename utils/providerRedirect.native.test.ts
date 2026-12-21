@@ -16,7 +16,7 @@ let wire: { path: string; method: string; body: string; auth: string | undefined
 beforeEach(async () => {
     // Never load or send provider credentials. The HTTP boundary also scrubs
     // both actual producers' credential headers before any native dispatch.
-    jest.replaceProperty(process, 'env', { NETWORK: 'preview', BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
+    jest.replaceProperty(process, 'env', { NETWORK: 'preview', BLOCKFROST_API_KEY: 'fixture-key', DEMETER_BLOCKFROST_API_KEY: 'fixture-preview-demeter', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
     jest.isolateModules(() => { helpers = require('./helpers'); });
     status = 302;
     headerWait = '3600';
@@ -27,7 +27,7 @@ beforeEach(async () => {
         request.on('data', chunk => chunks.push(Buffer.from(chunk)));
         request.on('end', () => {
             wire.push({ path: request.url!, method: request.method!, body: Buffer.concat(chunks).toString(),
-                auth: request.headers.authorization, project: request.headers.project_id as string | undefined, at: Date.now() });
+                auth: request.headers.authorization, project: request.headers['dmtr-api-key'] as string | undefined, at: Date.now() });
             const first = request.url!.endsWith('/first');
             response.statusCode = first ? status : 200;
             response.setHeader('Content-Type', 'application/json');
@@ -42,12 +42,12 @@ beforeEach(async () => {
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     global.fetch = (input, init) => {
         const url = new URL(String(input));
-        if (!(url.hostname.endsWith('.koios.rest') || url.hostname.endsWith('.blockfrost.io'))) {
+        if (!(url.hostname.endsWith('.koios.rest') || url.hostname === 'cardano-preview.blockfrost-m1.dmtr.host')) {
             throw new Error('Unexpected provider destination in native loopback test');
         }
         const headers = new Headers(init?.headers);
         if (headers.has('Authorization')) headers.set('Authorization', 'Bearer fixture-token');
-        if (headers.has('project_id')) headers.set('project_id', 'fixture-key');
+        if (headers.has('project_id')) throw new Error('Preview must not send a hosted key');
         // Forward real redirect/method/body/signal options UNCHANGED. Native
         // fetch, not this adapter, decides whether Location is followed.
         return nativeFetch(`${origin}${url.pathname}${url.search}`, { ...init, headers });
@@ -64,7 +64,7 @@ afterEach(async () => {
 const call = (provider: string, path: string, admission?: KoiosAdmission) => provider === 'koios'
     ? helpers.fetchKoios(path, 'POST', JSON.stringify({ fixture: true }), admission)
     : helpers.blockfrostApiCall(path, admission);
-const prefix = (provider: string) => provider === 'koios' ? '/api/v1' : '/api/v0';
+const prefix = (provider: string) => provider === 'koios' ? '/api/v1' : '';
 
 // Invariant: every first HTTP response reaches the limiter before ANY follow-up.
 // Failure: native redirect-follow hides the 3xx wait and dispatches Location early.
@@ -97,7 +97,7 @@ describe.each(['koios', 'blockfrost'])('%s native HTTP admission', provider => {
             expect(response.headers.get('Retry-After')).toBe(headerWait ?? null);
             expect(response.bodyUsed).toBe(false);
             expect(await response.json()).toEqual(firstBody);
-            expect(wire[0].project).toBe('fixture-key');
+            expect(wire[0].project).toBe('fixture-preview-demeter');
         }
         const floors: number[] = [];
         const deadline = Date.now() + 240_000;

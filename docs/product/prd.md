@@ -74,6 +74,7 @@ Reading Handle state directly from chain providers for every request is expensiv
 - API side may use async operations
 - Store-first serving model returns `202` while still catching up
 - Scheduled scanning can use managed Demeter UTxORPC without locally hosting cardano-node or Ogmios
+- Preview compatibility REST reads must use Demeter without a hosted Blockfrost fallback, including during catch-up and snapshot bootstrap
 - Chain ingestion must preserve every Handle-policy touch, complete-block ordering, datum/script/metadata fidelity, and rollback-safe cursor semantics
 - Deployment targets include local Docker/Node and self-hosted box functions; AWS Lambda/ALB deployment is retired
 - Deployment orchestration is owned by the box workflow and the sibling `adahandle-deployments` build scripts

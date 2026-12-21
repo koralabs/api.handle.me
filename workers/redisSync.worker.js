@@ -44,6 +44,61 @@ export async function claimSnapshot(client, args) {
     }
 }
 
+// Valkey does not roll back a script after a runtime error, so every rename source is checked before any live key changes.
+// KEYS: loader owner, scanner lease, live metrics, live progress, then staged/live RENAME pairs, then obsolete live keys.
+const PUBLISH_SCRIPT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+local expected = cjson.decode(ARGV[4])
+local function matches(key, fields)
+  local n = 0
+  for field, value in pairs(fields) do
+    if redis.call('HGET', key, field) ~= value then return false end
+    n = n + 1
+  end
+  return redis.call('HLEN', key) == n
+end
+if not matches(KEYS[3], expected.originalMetrics) or not matches(KEYS[4], expected.originalProgress) then return -1 end
+local last = 4 + 2 * tonumber(ARGV[3])
+for i = 5, last, 2 do
+  if redis.call('EXISTS', KEYS[i]) ~= 1 then return -1 end
+end
+for i = last + 1, #KEYS do redis.call('DEL', KEYS[i]) end
+for i = 5, last, 2 do redis.call('RENAME', KEYS[i], KEYS[i + 1]) end
+redis.call('DEL', KEYS[4])
+return 1
+`;
+
+async function publishSnapshot(client, fence, args) {
+    const { liveTag, stageTag, liveRoots, originalMetrics, originalProgress } = args;
+    const roots = new Set(liveRoots.map(key => key.slice(liveTag.length + 1)));
+    const enumerate = async tag => {
+        const found = new Set(); // SCAN may repeat keys; never rename a source twice.
+        let cursor = '0';
+        do {
+            const [next, page] = await fencedSnapshotCall(client, fence, 'scan', [cursor, { match: `${tag}:*`, count: 1000 }]);
+            cursor = String(next);
+            for (const key of page) {
+                const suffix = String(key).slice(tag.length + 1);
+                if (roots.has(suffix.split(':', 1)[0])) found.add(suffix);
+            }
+        } while (cursor !== '0');
+        return found;
+    };
+    const staged = await enumerate(stageTag);
+    if (!staged.has('metrics')) return -1;
+    const obsolete = await enumerate(liveTag);
+    const keys = [fence.key, fence.scannerKey, `${liveTag}:metrics`, `${liveTag}:snapshot_loader:progress`];
+    for (const suffix of staged) {
+        obsolete.delete(suffix);
+        keys.push(`${stageTag}:${suffix}`, `${liveTag}:${suffix}`);
+    }
+    for (const suffix of obsolete) keys.push(`${liveTag}:${suffix}`);
+    const expected = { originalMetrics: hashImage(originalMetrics), originalProgress: hashImage(originalProgress) };
+    return fencedSnapshotCall(client, fence, 'customCommand', [[
+        'EVAL', PUBLISH_SCRIPT, String(keys.length), ...keys, fence.owner, fence.scannerOwner, String(staged.size), JSON.stringify(expected)
+    ]]);
+}
+
 export async function fencedSnapshotCall(client, fence, cmd, args) {
     await client.watch([fence.key, fence.scannerKey]);
     try {
@@ -55,6 +110,10 @@ export async function fencedSnapshotCall(client, fence, cmd, args) {
         batch.pexpire(fence.scannerKey, snapshotTTL);
         if (cmd === 'batch') {
             for (const [method, values] of args[0]) batch[method](...values);
+        } else if (cmd === 'scan') {
+            // Glide Batch has no scan method; keep SCAN in the watched transaction.
+            const [cursor, { match, count }] = args;
+            batch.customCommand(['SCAN', cursor, 'MATCH', match, 'COUNT', String(count)]);
         } else batch[cmd](...args);
         const result = await client.exec(batch, true);
         if (result === null) throw new Error('Snapshot ownership fence changed');
@@ -98,6 +157,22 @@ if (parentPort) {
             if (payload.cmd === 'snapshotClaim') {
                 const result = await claimSnapshot(await getSnapshotClient(), payload.args[0]);
                 reply.postMessage({ id, ok: true, result });
+                return;
+            }
+            if (payload.cmd === 'snapshotPublish') {
+                const result = await publishSnapshot(await getSnapshotClient(), payload.fence, payload.args[0]);
+                reply.postMessage({ id, ok: true, result });
+                return;
+            }
+            if (payload.cmd === 'snapshotDropStage') {
+                // Unfenced on purpose: the prefix embeds this loader's private owner token, so no successor shares it.
+                let cursor = '0';
+                do {
+                    const [next, page] = await client.scan(cursor, { match: `${payload.args[0]}:*`, count: 1000 });
+                    cursor = String(next);
+                    if (page.length) await client.del(page);
+                } while (cursor !== '0');
+                reply.postMessage({ id, ok: true, result: 1 });
                 return;
             }
             if (payload.cmd === 'snapshotRelease') {
