@@ -73,7 +73,9 @@ const maybeNotifyStalePublishedSnapshot = async (network: string, utxoSchemaVers
             category: LogCategory.NOTIFY,
             event: 'snapshot.handler.snapshotStaleAfterFailure'
         });
-    } catch {}
+    } catch {
+        // Best-effort staleness alert: never fail the snapshot handler because the check itself failed.
+    }
 };
 
 const pruneExpiredArchivedSnapshots = async (s3Client: S3Client, network: string, utxoSchemaVersion: number, now = Date.now()) => {
@@ -106,12 +108,12 @@ const pruneExpiredArchivedSnapshots = async (s3Client: S3Client, network: string
 const getRedisItems = async () => {
     const utxos: Map<string, UTxOWithTxInfo | null> = new Map();
     const mints: Map<string, MintingData[] | null> = new Map();
-    let handleNames: string[] = [];
-    let scannedBlocks: { slot: number; hash: string }[] = [];
+    let handleNames: string[];
+    let scannedBlocks: { slot: number; hash: string }[];
 
     let lastSlot = 0; // Lets hardcode this to 20 blocks ago (from Bf) To avoid recording a rollback to the snapshot
-    let lastHash = '';
-    let utxoSchemaVersion = 0;
+    let lastHash: string;
+    let utxoSchemaVersion: number;
 
     try {
         const redisHandleStore = getHandlesStore();
@@ -182,8 +184,8 @@ const getRedisItems = async () => {
                     const item = pipelineResults[i];
                     const filteredResults: MintingData[] = item
                         ? Array.from(item)
-                              .map((md) => JSON.parse(md))
-                              .filter((md) => md.created_slot <= lastSlot)
+                            .map((md) => JSON.parse(md))
+                            .filter((md) => md.created_slot <= lastSlot)
                         : [];
                     mints.set(mintKeys[i], filteredResults);
                 }
