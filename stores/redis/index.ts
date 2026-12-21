@@ -1,4 +1,4 @@
-import { ApiIndexType, chunk, Holder, HolderHandleNames, IApiMetrics, IApiStore, IHandleFileContent, IndexNames, ISlotHistory, isNumeric, LogCategory, Logger, MintingData, NETWORK, SortAndLimitOptions, StoredHandle, UTxOFunctionName, UTxOFunctions, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
+import { ApiIndexType, chunk, Holder, HolderHandleNames, IApiMetrics, IApiStore, IndexNames, ISlotHistory, isNumeric, LogCategory, Logger, MintingData, NETWORK, SortAndLimitOptions, StoredHandle, UTxOFunctionName, UTxOFunctions, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import { GlideString, HashDataType, SortOptions } from '@valkey/valkey-glide';
 import { promisify } from 'util';
 import { createHash, randomUUID } from 'crypto';
@@ -239,11 +239,9 @@ export class RedisHandlesStore implements IApiStore {
         }
         const mintingChunks = snapshot ? chunk(Object.entries(snapshot.mintingData), MAX_SETS_PER_PIPE) : [];
         const utxoChunks = snapshot ? chunk([...snapshot.utxos].sort((a, b) => a.slot - b.slot), MAX_SETS_PER_PIPE) : [];
-        let mdIdx = 0;
-        let utxoIdx = 0;
         if (existing) {
-            mdIdx = Number(existing.mdIdx);
-            utxoIdx = Number(existing.utxoIdx);
+            const mdIdx = Number(existing.mdIdx);
+            const utxoIdx = Number(existing.utxoIdx);
             if (existing.snapshotDigest !== digest || existing.snapshotHash !== id ||
                 Number(existing.utxoSchemaVersion) !== currentUTxOSchemaVersion ||
                 !/^\d+$/.test(existing.mdIdx) || !/^\d+$/.test(existing.utxoIdx) ||

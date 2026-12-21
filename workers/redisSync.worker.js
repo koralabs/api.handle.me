@@ -228,12 +228,14 @@ if (parentPort) {
     });
 }
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- debug helper, enabled by uncommenting its call above
 function logKeyRequest(key, payload) {
     if (payload.args && payload.args.length > 0 && typeof payload.args[0] == 'string' && payload.args[0].startsWith(key)) {
         Logger.local({ message: `Valkey request for ${payload.args[0]}: ${JSON.stringify(payload)}` });
     }
 }
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- debug helper, enabled by uncommenting its call above
 function logKeyResult(key, payload, result) {
     if (payload.args && payload.args.length > 0 && typeof payload.args[0] == 'string' && payload.args[0].startsWith(key)) {
         Logger.local({ message: `Valkey result for ${payload.args[0]}: ${JSON.stringify(result)}` });
