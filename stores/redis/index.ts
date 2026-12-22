@@ -758,8 +758,10 @@ export class RedisHandlesStore implements IApiStore {
             else {
                 try {
                     // Inline datum bytes are hex strings, even when every nibble is a decimal digit.
+                    // A datum is CBOR hex: parsed as JSON, an all-digit one becomes a (rounded) number. UTxO datum text stays byte-exact.
                     const utxoDatum = field === 'datum' && key.startsWith(`${getApiIndexRootKey(IndexNames.UTXO)}:`);
-                    if (utxoDatum || ['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
+                    if (field === 'datum' && !utxoDatum) { if (value.toString() !== 'null') result[field] = value.toString(); }
+                    else if (utxoDatum || ['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
                     else result[field] = JSON.parse(value.toString()); // This covers object, array, boolean, number
                 } catch {
                     result[field] = value.toString();
