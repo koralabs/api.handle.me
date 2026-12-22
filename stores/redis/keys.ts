@@ -59,3 +59,6 @@ export const getApiRegistryLabelsKey = (network = NETWORK) => getApiCacheKey('re
 // truly-missed canonical blocks (vs. blocks we correctly scanned but that had no handle
 // activity, which would otherwise be false positives for missed-block drift detection).
 export const getApiScannedBlocksKey = (network = NETWORK) => getApiCacheKey('scanned_blocks', network);
+
+// Hash: blockHash -> what that block changed, so a rollback can undo orphaned blocks and replay canonical ones.
+export const getApiBlockUndoKey = (network = NETWORK) => getApiCacheKey('block_undo', network);
