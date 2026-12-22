@@ -40,6 +40,8 @@ export const getApiScannerLeaseKey = (network = NETWORK) => getApiCacheKey('scan
 
 export const getApiScannerRecoveryKey = (network = NETWORK) => getApiCacheKey('scanner:recovery', network);
 
+export const getApiScannerHeldBlockKey = (blockHash: string, network = NETWORK) => getApiCacheKey(`scanner:held_block:${blockHash}`, network);
+
 export const getApiMptRootHashKey = (network = NETWORK) => getApiCacheKey('mpt_root_hash', network);
 
 // Set when the scan-finally MPT rebuild throws (Valkey blip, deadline overshoot, etc.). The
