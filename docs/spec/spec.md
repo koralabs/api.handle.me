@@ -90,7 +90,7 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
 - `POST /handles/list` batch lookup/reverse-lookup by filter type
 - `GET /handles/:handle` handle details (supports `?hex=true`)
 - `GET /handles/:handle/utxo` UTxO payload for current handle location
-- `GET /handles/:handle/personalized` personalization payload
+- `GET /handles/:handle/personalized` personalization payload; a reference token with no readable datum yields the stored personalization, or `{}`
 - `GET /handles/:handle/personalized/utxo` reference token UTxO
 - `GET /handles/:handle/subhandle-settings` subhandle settings
 - `GET /handles/:handle/subhandle-settings/utxo` subhandle settings UTxO
