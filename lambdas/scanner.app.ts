@@ -953,8 +953,11 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
 
     // An orphaned handle is rebuilt from its owner token's canonical output. Without that output (rolled-back
     // mint, or a provider that has not served it) nothing is changed and the cursor stays put.
-    const readOwners = new Set(repairCanonicalUTxOs.flatMap((u) => u.handles.flatMap(([policy, names]) => names.map((name) => `${policy}.${name}`))));
-    const unread = storedHandles.filter((h) => orphanedHandles.has(h.name) && !readOwners.has(`${h.policy}.${h.hex}`)).map((h) => h.name);
+    const readOwners = new Set(repairCanonicalUTxOs.flatMap((u) => u.handles.flatMap(([, assetNames]) => assetNames.map((assetName) => {
+        const { name, isCip67, assetLabel } = getHandleNameFromAssetName(assetName);
+        return !isCip67 || assetLabel === AssetNameLabel.LBL_222 || assetLabel === AssetNameLabel.LBL_000 ? name : undefined;
+    }))));
+    const unread = storedHandles.filter((h) => orphanedHandles.has(h.name) && !readOwners.has(h.name)).map((h) => h.name);
     if (unread.length) {
         Logger.log({
             message: `Rollback repair held: no canonical owner output for ${unread.join(', ')}. State and cursor are unchanged.`,
