@@ -13,6 +13,7 @@ import {
     isRegistryLabel
 } from '../utils/assetLabelRegistry';
 import { canonicalJsonStringify } from '../utils/helpers';
+import { CustodyUTxO, datumAssets, isDatumSource, isDatumToken } from '../utils/datumCustody';
 import { isHandlePersonalized } from '../utils/isPersonalized';
 import { decodeCborFromIPFSFile } from '../utils/ipfs';
 const blackListedIpfsCids: string[] = [];
@@ -20,6 +21,9 @@ const isTestnet = NETWORK.toLowerCase() !== 'mainnet';
 const magicSlotsRange = 50_000; // This is arbitrary and should be adjusted if not enough or too many slots come back from queries.
 process.env.INDEX_SCHEMA_VERSION ??= '3'
 process.env.UTXO_SCHEMA_VERSION ??= '1'
+
+/** `unverified_datum`: the datum token left verified custody. `rebuild_indexes`: carried over by a rebuild. */
+export type HeldHandle = StoredHandle & { unverified_datum?: boolean; rebuild_indexes?: boolean };
 
 /********** RewoundHandle IS USED TO FLAG THE HANDLE TO AVOID SAVING SLOT HISTORY ********************/
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
@@ -587,9 +591,24 @@ export class HandlesRepository {
         return [...utxoIds as string[]].map(id => this.store.getHashFromIndex(IndexNames.UTXO, id) as UTxOWithTxInfo);
     }
 
+    // The last verified holding of a held datum token stays stored, so a rebuild or snapshot can replay it.
+    private getHeldUTxOs(ids: string[]): Set<string> {
+        if (!ids.length) return new Set();
+        const records = (this.store.pipeline(() => {
+            ids.forEach((id) => this.getUTxO(id));
+        }) as (CustodyUTxO | undefined)[]);
+        const candidates = records.flatMap((record, i) => (record ? datumAssets(record).map(({ name }) => ({ id: ids[i], name: getHandleNameFromAssetName(name).name })) : []));
+        if (!candidates.length) return new Set();
+        const handles = this.store.pipeline(() => {
+            candidates.forEach(({ name }) => this.store.getHashFromIndex(IndexNames.HANDLE, name));
+        }) as (HeldHandle | undefined)[];
+        return new Set(candidates.filter(({ id }, i) => handles[i]?.unverified_datum && handles[i]?.reference_utxo === id).map(({ id }) => id));
+    }
+
     public removeUTxOs(utxos: string[]) {
+        const held = this.getHeldUTxOs(utxos);
         this.store.pipeline(() => {
-            for (const utxo of utxos) {
+            for (const utxo of utxos.filter((id) => !held.has(id))) {
                 this.store.removeValuesFromOrderedSet(IndexNames.UTXO_SLOT, utxo);
                 this.store.removeKeyFromIndex(IndexNames.UTXO, utxo);
             }
@@ -921,6 +940,11 @@ export class HandlesRepository {
         const amount = handle.amount - 1;
 
         if (amount <= 0) {
+            const held = handle as HeldHandle;
+            if (held.unverified_datum && held.reference_utxo) {
+                this.store.removeValuesFromOrderedSet(IndexNames.UTXO_SLOT, held.reference_utxo);
+                this.store.removeKeyFromIndex(IndexNames.UTXO, held.reference_utxo);
+            }
             // if (handle.name == 'ap@adaprotocol')
             //     debugLog('ap@adaprotocol being burned', slotNumber, handle);
             this.store.removeKeyFromIndex(IndexNames.HANDLE, handle.name);
@@ -1065,6 +1089,14 @@ export class HandlesRepository {
                         : false 
                     : mintedAssetNames.includes(handle.hex)
 
+                if (isDatumToken(assetName)) {
+                    if (!isDatumSource(utxo as CustodyUTxO)) {
+                        this.holdDatum(utxo, assetDetails.assetLabel!, handle as HeldHandle, existingHandle as HeldHandle | undefined, handles, holders);
+                        continue;
+                    }
+                    if ((handle as HeldHandle).unverified_datum) (handle as HeldHandle).unverified_datum = false;
+                }
+
                 switch (assetDetails.assetLabel) {
                     case null:
                     case AssetNameLabel.NONE:
@@ -1202,6 +1234,32 @@ export class HandlesRepository {
                 //     debugLog('PROCESSED SCANNED INFO END', slotNumber, handle) 
             }  
         }
+    }
+
+    // The token is not held at a verified script: change nothing the record serves, mark it and alert once.
+    private holdDatum(utxo: UTxOWithTxInfo, assetLabel: string, built: HeldHandle, existing?: HeldHandle, handles?: Map<string, StoredHandle>, holders?: Map<string, HolderHandleNames>) {
+        const name = built.name;
+        // A rebuild reports one summary instead.
+        if (!existing?.unverified_datum && !(this.store as { isRebuilding?: () => boolean }).isRebuilding?.()) {
+            Logger.log({ message: `Datum not applied for ${name}: its token is not held at an approved script (${utxo.id}). Serving the last verified values.`, category: LogCategory.ERROR, event: 'handle.unverifiedDatum' });
+        }
+        // A virtual SubHandle with no verified history (clean rebuild) stays taken and has no address. Never the holder's.
+        if (!existing && assetLabel !== AssetNameLabel.LBL_000) return;
+        const held: HeldHandle = { ...(existing ?? built), unverified_datum: true };
+        const needsIndexes = !existing || !!held.rebuild_indexes;
+        delete held.rebuild_indexes;
+        if (!existing) {
+            held.handle_type = HandleType.VIRTUAL_SUBHANDLE;
+            held.resolved_addresses = { ada: '' };
+            held.utxo = '';
+        }
+        if (needsIndexes) {
+            this.updateHolder(held, holders);
+            this.save(held);
+        } else {
+            this.store.setHashOnIndex(IndexNames.HANDLE, name, held);
+        }
+        handles?.set(name, held);
     }
 
     public save(handle: StoredHandle | RewoundHandle | UpdatedOwnerHandle, oldHandle?: StoredHandle) {
