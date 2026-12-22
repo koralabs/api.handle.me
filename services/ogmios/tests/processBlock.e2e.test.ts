@@ -1,5 +1,5 @@
 import { BlockPraos, Point, Script, Tip } from '@cardano-ogmios/schema';
-import { AssetNameLabel, HandleType, Logger, MintingData, StoredHandle, encodeJsonToDatum } from '@koralabs/kora-labs-common';
+import { AssetNameLabel, bech32FromHex, HandleType, Logger, MintingData, StoredHandle, encodeJsonToDatum } from '@koralabs/kora-labs-common';
 import WebSocket from 'ws';
 import { HandlesRepository } from '../../../repositories/handlesRepository';
 import { RedisHandlesStore } from '../../../stores/redis';
@@ -33,6 +33,7 @@ describe('processBlock Tests', () => {
         height: 0
     };
 
+    const datumScriptAddress = bech32FromHex('708585b4892cec81880ed30d7e80fb0ffbe15c5224b76d2cc4e3dd040d', true);
     const defaultAddress = 'addr_test1qzdzhdzf9ud8k2suzryvcdl78l3tfesnwp962vcuh99k8z834r3hjynmsy2cxpc04a6dkqxcsr29qfl7v9cmrd5mm89qfmc97q';
     const policyId = 'f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a';
     const hexName = '7465737431323334';
@@ -56,7 +57,10 @@ describe('processBlock Tests', () => {
         }
     });
 
-    const txBlock = ({ address = defaultAddress, policy = policyId, handleHexName = hexName, handleName = name, isMint = true, datum = undefined, script = undefined, isBurn = false, slot = 0, additionalAssets = {} }: { address?: string | undefined; policy?: string | undefined; handleHexName?: string | undefined; handleName?: string | undefined; isMint?: boolean | undefined; datum?: string; script?: Script; isBurn?: boolean; slot?: number; additionalAssets?: { [key: string]: bigint } }): BlockPraos => ({
+    const txBlock = ({ address: at = defaultAddress, policy = policyId, handleHexName = hexName, handleName = name, isMint = true, datum = undefined, script = undefined, isBurn = false, slot = 0, additionalAssets = {} }: { address?: string | undefined; policy?: string | undefined; handleHexName?: string | undefined; handleName?: string | undefined; isMint?: boolean | undefined; datum?: string; script?: Script; isBurn?: boolean; slot?: number; additionalAssets?: { [key: string]: bigint } }): BlockPraos => {
+        // Reference and virtual tokens live at an approved script; their datums are ignored anywhere else.
+        const address = at === defaultAddress && /^(000643b0|00000000)/.test(handleHexName) ? datumScriptAddress : at;
+        return ({
         ancestor: 'test',
         era: 'babbage',
         type: 'praos',
@@ -159,6 +163,7 @@ describe('processBlock Tests', () => {
                   }
         ]
     });
+    };
 
     describe('It should handle strangely ordered blocks', () => {
         it('Should save Handle updates even if out of order', async () => {
@@ -681,7 +686,7 @@ describe('processBlock Tests', () => {
         tx.id = 'split_tx';
         tx.outputs = [
             {
-                address: defaultAddress,
+                address: datumScriptAddress,
                 datum: cbor,
                 value: {
                     ada: { lovelace: BigInt(1) },
@@ -723,7 +728,7 @@ describe('processBlock Tests', () => {
         firstTx.id = 'order_tx_100';
         firstTx.outputs = [
             {
-                address: defaultAddress,
+                address: datumScriptAddress,
                 datum: cbor,
                 value: {
                     ada: { lovelace: BigInt(1) },
