@@ -302,6 +302,8 @@ export class RedisHandlesStore implements IApiStore {
         this.rebuilding = true;
         try {
             if (snapshot) {
+                // Read before the wipe: records of held datum tokens cannot be recomputed from the snapshot's outputs.
+                const handles = this.heldHandles(snapshot.utxos);
                 if (!existing) {
                     this.clearNamespace();
                     writeProgress();
@@ -315,7 +317,6 @@ export class RedisHandlesStore implements IApiStore {
                     mdIdx++;
                     writeProgress();
                 }
-                const handles = new Map<string, StoredHandle>();
                 const holders = new Map<string, HolderHandleNames>();
                 const mintData = new Map(Object.entries(snapshot.mintingData));
                 for (; utxoIdx < utxoChunks.length;) {
@@ -739,7 +740,9 @@ export class RedisHandlesStore implements IApiStore {
             if (value.toString() == `${key}:${field}`) result[field] = this.rehydrateObjectFromCache(`${key}:${field}`);
             else {
                 try {
-                    if (['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
+                    // A datum is CBOR hex: parsed as JSON, an all-digit one becomes a (rounded) number.
+                    if (field === 'datum') { if (value.toString() !== 'null') result[field] = value.toString(); }
+                    else if (['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
                     else result[field] = JSON.parse(value.toString()); // This covers object, array, boolean, number
                 } catch {
                     result[field] = value.toString();
@@ -764,7 +767,8 @@ export class RedisHandlesStore implements IApiStore {
         const view = new Int32Array(sab);
 
         const { port1, port2 } = new MessageChannel();
-        RedisHandlesStore._worker.postMessage({ id, sab, payload: { id, cmd, args, fence: this.snapshotFence }, reply: port2 }, [port2]);
+        // A scan only reads and cannot be queued in the fenced transaction; the deletes it feeds stay fenced.
+        RedisHandlesStore._worker.postMessage({ id, sab, payload: { id, cmd, args, fence: cmd === 'scan' ? undefined : this.snapshotFence }, reply: port2 }, [port2]);
 
         // Block up to 30s so we don't hang forever
         const status = Atomics.wait(view, 0, 0, 20_000);
