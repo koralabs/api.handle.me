@@ -90,7 +90,7 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
 - `POST /handles/list` batch lookup/reverse-lookup by filter type
 - `GET /handles/:handle` handle details (supports `?hex=true`)
 - `GET /handles/:handle/utxo` UTxO payload for current handle location
-- `GET /handles/:handle/personalized` personalization payload
+- `GET /handles/:handle/personalized` personalization payload; a reference token with no readable datum yields the stored personalization, or `{}`
 - `GET /handles/:handle/personalized/utxo` reference token UTxO
 - `GET /handles/:handle/subhandle-settings` subhandle settings
 - `GET /handles/:handle/subhandle-settings/utxo` subhandle settings UTxO
@@ -183,6 +183,7 @@ API transition rule:
 ## Scanner and Rollback
 - Ogmios and scheduled scanners process each block transaction synchronously, updating UTxOs and indexes in order.
 - Demeter mode uses one `ReadTip` boundary and a server-side `WatchTx` predicate containing both Handle policies. `movesAsset` matches resolved inputs, outputs, and mint/burn activity, so transfers away from tracked outputs and pure burns are not omitted.
+- Output addresses are stored as Koios stores them: bech32, and base58 for Byron addresses. The stream carries a native reference script only as a parsed structure, so such a transaction is read from Koios (`tx_info`), the record the block scan stores. Until Koios has it, the scan holds at the block before and retries on each run; after five runs on the same block it logs one `scannerLambda.koiosTxHeld` WARN.
 - `WatchTx` emits one event per matching transaction but no explicit end-of-block event for matching blocks. The scanner therefore buffers a block until the first event from the following block. It deliberately stops before the `ReadTip` boundary, leaving at most one complete block for the next invocation rather than committing a possibly partial tip block.
 - Every streamed block is represented: a matching block has `apply` events and a non-matching block has `idle`. Block heights must be contiguous; duplicate events are deduplicated, while a gap, conflicting tip hash, missing field, unsupported script language, invalid intersection, or provider error halts without fallback or cursor advancement.
 - Failed transactions are discarded. Successful transactions preserve stream order, resolved spent-input references, datum CBOR, metadata label 721, and Plutus V1/V2/V3 reference-script types before entering the existing repository mutation path.
@@ -222,6 +223,8 @@ API transition rule:
 - Snapshot-import progress marker is tagged with `utxoSchemaVersion` and `snapshotHash`. An invocation that resumes with a marker whose tags don't match the currently-fetched snapshot deletes the marker, calls `clearNamespace`, and restarts from chunk 0 — so a schema bump or replaced S3 snapshot across invocations can't silently apply stale offsets to new data.
 
 ### Blockfrost transport and fallback fidelity
+
+Preprod sends every Blockfrost-compatible REST read (tip, canonical checks, `blocks/{id}/next` paging, transaction, datum, script and minting-data probe reads, and `bootstrap:apis`) to the Demeter Preprod REST port with `DEMETER_BLOCKFROST_API_KEY` in `dmtr-api-key`. A missing key throws before any request; there is no hosted fallback. With `SCANNER_CHAIN_SOURCE=demeter`, the Preprod scanner also holds at its stored cursor, without opening WatchTx or paging blocks, when neither Demeter nor Koios returns a tip slot, or when a deep-gap canonical check answers anything but 200 or 404 (`scannerLambda.chainTipUnavailable`, `scannerLambda.cursorUnconfirmed`). Preview and Mainnet routing and scan decisions on this branch are unchanged.
 
 Blockfrost callers share one process-lifetime limiter instance using the same parser/admission implementation as Koios, with independent provider state. Headers register directly at response receipt, body waits at body receipt, and every applicable signal is maxed. Success/exhausted and final-attempt holds bind later callers too. Existing pagination retry counts and pacing remain; no retry/fallback is added, and an unadmittable scanner wait is not retried early.
 
@@ -296,3 +299,7 @@ See `site.env` for the operator-facing glossary. Commonly used ones include:
 
 ## Note: Swagger File Location
 `app.ts` serves Swagger UI from a `./swagger.yml` file path at runtime. This repo maintains the OpenAPI spec at `docs/swagger.yml`; deployments should ensure the runtime file is present/packaged appropriately.
+
+## Reference and virtual datum sources
+
+A datum on a reference (`LBL_100`) or virtual (`LBL_000`) token is applied only when the token is held at a script listed in `utils/datumCustody.ts` (Mainnet; other networks are not yet listed). A token arriving from an unlisted holding stays unapplied even at a listed script (`unverified_datum` on the output), including within one block. Otherwise the handle keeps its last applied values and pointers, the last applied output stays stored so reindex and snapshot replay reproduce them, the record is marked `unverified_datum`, and one `handle.unverifiedDatum` error is logged per handle (a reindex or snapshot replay logs one summary instead). A snapshot restore reads these records before it clears the namespace and carries them over. A rebuild from unspent outputs alone cannot recompute those values: a virtual SubHandle then stays taken with no address, never the holder's.

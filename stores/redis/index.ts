@@ -9,6 +9,7 @@ import { DISABLE_HANDLES_SNAPSHOT, NODE_ENV, getSnapshotUrl } from '../../config
 import { handleEraBoundaries, MAX_SETS_PER_PIPE, META_INDEXES, ORDERED_SLOTS } from '../../config/constants';
 import { getHandleNameFromAssetName } from '../../services/ogmios/utils';
 import { canonicalJsonStringify } from '../../utils/helpers';
+import { CustodyUTxO, datumAssets, isDatumSource } from '../../utils/datumCustody';
 import { getSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { validateSnapshot } from '../../utils/verifiedSnapshot';
 import { getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey } from './keys';
@@ -115,10 +116,44 @@ export class RedisHandlesStore implements IApiStore {
         RedisHandlesStore._pipelinePendingHolderRemovals = undefined;
     }
 
+    // True while a reindex or snapshot replay runs, which reports held datums once instead of per handle.
+    private rebuilding = false;
+    public isRebuilding(): boolean {
+        return this.rebuilding;
+    }
+
+    private heldDatumNames(utxos: CustodyUTxO[]): string[] {
+        return [...new Set(utxos.filter((utxo) => !isDatumSource(utxo)).flatMap((utxo) => datumAssets(utxo).map(({ name }) => getHandleNameFromAssetName(name).name)))];
+    }
+
+    private reportHeldDatums(utxos: CustodyUTxO[]) {
+        const count = this.heldDatumNames(utxos).length;
+        if (count) Logger.log({ message: `Rebuild left datums unapplied for ${count} handles whose tokens are not held at an approved script.`, category: LogCategory.ERROR, event: 'handle.unverifiedDatum' });
+    }
+
+    // Records whose datum token is not in verified custody cannot be recomputed from unspent outputs, so a rebuild carries them over.
+    private heldHandles(utxos: CustodyUTxO[]): Map<string, StoredHandle> {
+        const names = this.heldDatumNames(utxos);
+        if (!names.length) return new Map();
+        const records = this.pipeline(() => {
+            names.forEach((name) => this.getHashFromIndex(IndexNames.HANDLE, name));
+        }) as (StoredHandle | undefined)[];
+        return new Map(records.flatMap((record, i) => (record ? [[names[i], { ...record, rebuild_indexes: true } as StoredHandle]] : [])));
+    }
+
     repopulateIndexesFromUTxOs(utxoFunctions: UTxOFunctions): void {
         let deleted = 0;
         let added = 0;
         const startTime = Date.now();
+        // iterate through UTXO_SLOT and grab the UTxOs using the slot.
+        const utxoIds = (this.getValuesFromOrderedSet(IndexNames.UTXO_SLOT, 0) ?? []) as string[];
+        Logger.log(`Repopulating indexes from ${utxoIds.length.toLocaleString()} UTxOs Ids`);
+        
+        const utxos = (this.pipeline(() => {
+            utxoIds.map(utxoId => this.getHashFromIndex(IndexNames.UTXO, utxoId)).filter(Boolean)
+        }) as (UTxOWithTxInfo | undefined)[]).filter((utxo): utxo is UTxOWithTxInfo => !!utxo && Array.isArray(utxo.handles));
+
+        const handles = this.heldHandles(utxos);
         for (const indexName of Object.values(IndexNames)) {
             // Skip UTXO and MINT indexes
             if ([IndexNames.UTXO_SLOT, IndexNames.UTXO, IndexNames.MINT].includes(indexName)) continue;
@@ -143,18 +178,9 @@ export class RedisHandlesStore implements IApiStore {
             } while (cursor !== '0');
         }
 
-        // iterate through UTXO_SLOT and grab the UTxOs using the slot.
-        const utxoIds = (this.getValuesFromOrderedSet(IndexNames.UTXO_SLOT, 0) ?? []) as string[];
-        Logger.log(`Repopulating indexes from ${utxoIds.length.toLocaleString()} UTxOs Ids`);
-        
-        const utxos = (this.pipeline(() => {
-            utxoIds.map(utxoId => this.getHashFromIndex(IndexNames.UTXO, utxoId)).filter(Boolean)
-        }) as (UTxOWithTxInfo | undefined)[]).filter((utxo): utxo is UTxOWithTxInfo => !!utxo && Array.isArray(utxo.handles));
-
         const handleNames = utxos.flatMap(u => u.handles.flatMap(h => h[1]).map(h => getHandleNameFromAssetName(h).name));
 
         // TODO: This will have to be chunked to 10k at a time
-        const handles = new Map<string, StoredHandle>();
         const holders = new Map<string, HolderHandleNames>();
         const mintingData = new Map<string, MintingData[]>();
 
@@ -174,15 +200,22 @@ export class RedisHandlesStore implements IApiStore {
         Logger.log(`Built mint data for ${mintingData.size.toLocaleString()} handles`);
 
         const utxoChunks = chunk(utxos, MAX_SETS_PER_PIPE);
-        for (const utxoChunk of utxoChunks) {
-            this.pipeline(() => {
-                for (const utxo of utxoChunk) {
-                    utxoFunctions[UTxOFunctionName.UPDATE_HANDLE_INDEXES](utxo, mintingData, handles, holders);
-                    added++;
-                }
-            })
+        this.rebuilding = true;
+        try {
+            for (const utxoChunk of utxoChunks) {
+                this.pipeline(() => {
+                    for (const utxo of utxoChunk) {
+                        utxoFunctions[UTxOFunctionName.UPDATE_HANDLE_INDEXES](utxo, mintingData, handles, holders);
+                        added++;
+                    }
+                })
+            }
+        } finally {
+            this.rebuilding = false;
         }
-        
+
+        this.reportHeldDatums(utxos);
+
         // Log progress every 10k keys
         if (added % 10000 === 0) {
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
@@ -266,8 +299,11 @@ export class RedisHandlesStore implements IApiStore {
             mdIdx: String(mdIdx), utxoIdx: String(utxoIdx), utxoSchemaVersion: String(currentUTxOSchemaVersion),
             snapshotHash: id, snapshotDigest: digest
         });
+        this.rebuilding = true;
         try {
             if (snapshot) {
+                // Read before the wipe: records of held datum tokens cannot be recomputed from the snapshot's outputs.
+                const handles = this.heldHandles(snapshot.utxos);
                 if (!existing) {
                     this.clearNamespace();
                     writeProgress();
@@ -281,7 +317,6 @@ export class RedisHandlesStore implements IApiStore {
                     mdIdx++;
                     writeProgress();
                 }
-                const handles = new Map<string, StoredHandle>();
                 const holders = new Map<string, HolderHandleNames>();
                 const mintData = new Map(Object.entries(snapshot.mintingData));
                 for (; utxoIdx < utxoChunks.length;) {
@@ -294,11 +329,13 @@ export class RedisHandlesStore implements IApiStore {
                     utxoIdx++;
                     writeProgress();
                 }
+                this.reportHeldDatums(snapshot.utxos);
                 for (const blocks of chunk(snapshot.scannedBlocks ?? [], MAX_SETS_PER_PIPE)) this.addScannedBlocks(blocks);
             }
             this.setMetrics({ utxoSchemaVersion: currentUTxOSchemaVersion, indexSchemaVersion: this.getIndexSchemaVersion(), currentBlockHash: id, currentSlot: slot, startTimestamp: Date.now() });
             this.redisClientCall('del', [progressKey]);
         } finally {
+            this.rebuilding = false;
             this.snapshotFence = undefined;
             this.redisClientCall('snapshotRelease', fence);
         }
@@ -703,7 +740,9 @@ export class RedisHandlesStore implements IApiStore {
             if (value.toString() == `${key}:${field}`) result[field] = this.rehydrateObjectFromCache(`${key}:${field}`);
             else {
                 try {
-                    if (['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
+                    // A datum is CBOR hex: parsed as JSON, an all-digit one becomes a (rounded) number.
+                    if (field === 'datum') { if (value.toString() !== 'null') result[field] = value.toString(); }
+                    else if (['name', 'hex', 'default_in_wallet'].includes(field)) result[field] = value.toString();
                     else result[field] = JSON.parse(value.toString()); // This covers object, array, boolean, number
                 } catch {
                     result[field] = value.toString();
@@ -728,7 +767,8 @@ export class RedisHandlesStore implements IApiStore {
         const view = new Int32Array(sab);
 
         const { port1, port2 } = new MessageChannel();
-        RedisHandlesStore._worker.postMessage({ id, sab, payload: { id, cmd, args, fence: this.snapshotFence }, reply: port2 }, [port2]);
+        // A scan only reads and cannot be queued in the fenced transaction; the deletes it feeds stay fenced.
+        RedisHandlesStore._worker.postMessage({ id, sab, payload: { id, cmd, args, fence: cmd === 'scan' ? undefined : this.snapshotFence }, reply: port2 }, [port2]);
 
         // Block up to 30s so we don't hang forever
         const status = Atomics.wait(view, 0, 0, 20_000);

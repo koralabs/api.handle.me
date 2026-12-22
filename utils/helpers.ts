@@ -3,6 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
+import { getDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -29,16 +30,22 @@ const KOIOS_REQUEST_TIMEOUT_MS = 20_000;
 const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 
 const blockfrost = createProviderLimiter();
+let demeterRestObserved = false;
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
-    const headers = {
-        project_id: process.env.BLOCKFROST_API_KEY ?? '',
-        'Content-Type': 'application/json'
-    };
+    const demeter = getDemeterRestConfig();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (demeter) headers['dmtr-api-key'] = demeter.apiKey;
+    else headers.project_id = process.env.BLOCKFROST_API_KEY ?? '';
 
-    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/${endpointSegment}`;
+    const baseUrl = demeter?.baseUrl ?? `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0`;
+    const url = `${baseUrl}/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
+    if (demeter && response.ok && !demeterRestObserved) {
+        demeterRestObserved = true;
+        Logger.log({ message: 'Preprod chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'preprodDemeterRest.observed' });
+    }
     // Observe body hints without consuming the Response returned to callers.
     // Header registration already ran directly on the fetch promise.
     try {
