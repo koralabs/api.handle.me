@@ -203,6 +203,9 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
                 }
                 return acc;
             }, []);
+            // Demeter and Koios list the assets of one output in different orders: store one order.
+            for (const [, names] of [...handles, ...mint, ...burn]) names.sort();
+            for (const list of [handles, mint, burn]) list.sort(([a], [b]) => a.localeCompare(b));
 
             const metadata = Object.fromEntries(
                 Object.entries(t?.metadata ?? {})

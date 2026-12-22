@@ -6,7 +6,7 @@
 // One stream over recent blocks nominates COMPARE_HANDLE_BLOCKS (100) blocks with Handle transactions, and COMPARE_ORDINARY_BLOCKS
 // (100) of the others are sampled. Every transaction of each picked block is read from Koios, so a missed or extra one shows.
 // One request per COMPARE_INTERVAL_MS (1000), at most COMPARE_MAX_REQUESTS (200), every HTTP attempt counted. The first failed
-// request or stated wait ends the run. COMPARE_DUMP=1 also prints what was read, to re-compare without reading again.
+// request or stated wait ends the run. COMPARE_BLOCKS=h1,h2 compares just those block heights instead. COMPARE_DUMP=1 also prints what was read, to re-compare without reading again.
 import 'dotenv/config';
 import { isDeepStrictEqual } from 'node:util';
 import { HANDLE_POLICIES, Network, NETWORK } from '@koralabs/kora-labs-common';
@@ -127,23 +127,39 @@ const main = async () => {
     // Without the Demeter setting the REST helper would read hosted Blockfrost and prove nothing.
     if (!getDemeterRestConfig()) throw new Error('Set NETWORK=MAINNET and SCANNER_CHAIN_SOURCE=demeter');
 
-    const tip = await rest<Point>('blocks/latest');
-    const newest = tip.height - 20;
-    const start = await rest<Point>(`blocks/${newest - RANGE}`);
-    const streamed = await streamBlocks(start, newest);
-
-    const withHandles = streamed.filter((b) => b.transactions.length);
-    const others = streamed.filter((b) => !b.transactions.length);
-    const step = Math.max(1, Math.floor(others.length / Math.max(1, ORDINARY_BLOCKS)));
-    const ordinary = others.filter((_, i) => i % step === 0).slice(0, ORDINARY_BLOCKS);
-    const picked = [...withHandles, ...ordinary].sort((a, b) => a.ref.height - b.ref.height);
-    if (!withHandles.length) throw new Error('No block with a Handle transaction in the range, so nothing is proved');
-
-    // Hashes and transaction counts from Demeter REST, the list the catch-up path walks.
+    const picked: DemeterBlock[] = [];
     const listed = new Map<number, Point & { tx_count: number }>();
-    const last = picked[picked.length - 1].ref.height;
-    for (let page = 1; (page - 1) * 100 < last - start.height; page++) {
-        for (const block of await rest<(Point & { tx_count: number })[]>(`blocks/${start.hash}/next?order=asc&count=100&page=${page}`)) listed.set(block.height, block);
+    let withHandles = 0;
+    let ordinary = 0;
+    const named = (process.env.COMPARE_BLOCKS ?? '').split(',').filter(Boolean).map(Number);
+    for (const height of named) {
+        const start = await rest<Point>(`blocks/${height - 1}`);
+        const block = (await streamBlocks(start, height)).find((b) => b.ref.height === height);
+        if (!block?.transactions.length) throw new Error(`The stream gave no Handle transaction in block ${height}`);
+        picked.push(block);
+        withHandles++;
+        for (const next of await rest<(Point & { tx_count: number })[]>(`blocks/${start.hash}/next?order=asc&count=1&page=1`)) listed.set(next.height, next);
+    }
+    if (!named.length) {
+        const tip = await rest<Point>('blocks/latest');
+        const newest = tip.height - 20;
+        const start = await rest<Point>(`blocks/${newest - RANGE}`);
+        const streamed = await streamBlocks(start, newest);
+
+        const matching = streamed.filter((b) => b.transactions.length);
+        const others = streamed.filter((b) => !b.transactions.length);
+        const step = Math.max(1, Math.floor(others.length / Math.max(1, ORDINARY_BLOCKS)));
+        const sample = others.filter((_, i) => i % step === 0).slice(0, ORDINARY_BLOCKS);
+        picked.push(...[...matching, ...sample].sort((a, b) => a.ref.height - b.ref.height));
+        if (!matching.length) throw new Error('No block with a Handle transaction in the range, so nothing is proved');
+        withHandles = matching.length;
+        ordinary = sample.length;
+
+        // Hashes and transaction counts from Demeter REST, the list the catch-up path walks.
+        const last = picked[picked.length - 1].ref.height;
+        for (let page = 1; (page - 1) * 100 < last - start.height; page++) {
+            for (const block of await rest<(Point & { tx_count: number })[]>(`blocks/${start.hash}/next?order=asc&count=100&page=${page}`)) listed.set(block.height, block);
+        }
     }
 
     const txRows: { block_hash: string; tx_hash: string }[] = [];
@@ -170,8 +186,8 @@ const main = async () => {
         report.transactions += scan.transactions.length;
         report.utxos += scan.utxos.length;
     }
-    report.handleBlocks = withHandles.length;
-    report.ordinaryBlocks = ordinary.length;
+    report.handleBlocks = withHandles;
+    report.ordinaryBlocks = ordinary;
 };
 
 main().then(() => finish()).catch((error: Error) => finish(report.stopped || error.message));
