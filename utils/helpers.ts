@@ -207,6 +207,7 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
                         const { version, ...policies } = labelObj as any;
                         const filteredPolicies = Object.fromEntries(
                             Object.entries(policies)
+                                .filter(([, assets]) => assets !== null)
                                 .map(([policyId, assets]) => {
                                     // Only handles in this UTxO
                                     const filteredAssets = Object.fromEntries(Object.entries(assets as any).filter(([assetName]) => handles.flatMap((h) => h[1]).includes(assetName) || handles.flatMap((h) => h[1]).includes(Buffer.from(assetName).toString('hex'))));

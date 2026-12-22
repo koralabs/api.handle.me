@@ -392,6 +392,15 @@ describe('helper tests', () => {
             const withNullLabel = buildUTxOsFromKoiosTxs(koiosTransaction.map((t) => ({ ...t, metadata: { '721': null } as any })));
             expect(withNullLabel.map((u) => u.id)).toEqual(result.map((u) => u.id));
             expect(withNullLabel.every((u) => Object.keys(u.metadata).length === 0)).toBe(true);
+
+            // A null policy value must not discard valid sibling metadata or change output identity.
+            const nullPolicy = '0'.repeat(56);
+            const withNullPolicy = buildUTxOsFromKoiosTxs(koiosTransaction.map((t) => ({
+                ...t,
+                metadata: { '721': { ...((t.metadata as any)['721']), [nullPolicy]: null } } as any
+            })));
+            expect(withNullPolicy.map((u) => u.id)).toEqual(result.map((u) => u.id));
+            expect(withNullPolicy.map((u) => u.metadata)).toEqual(result.map((u) => u.metadata));
         });
     });
 
