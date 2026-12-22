@@ -1,5 +1,6 @@
 import { CardanoSyncClient, CardanoTxEvent, CardanoWatchClient } from '@utxorpc/sdk';
 import { bech32 } from 'bech32';
+import bs58 from 'bs58';
 import { KoiosTxInfo } from '../../interfaces/provider.interface';
 
 export interface ChainPoint {
@@ -20,6 +21,22 @@ export class DemeterRollbackError extends Error {
     constructor(public readonly block: DemeterBlockRef) {
         super(`Demeter reported a rollback at slot ${block.slot} (${block.hash})`);
         this.name = 'DemeterRollbackError';
+    }
+}
+
+// The stream carries a native script only as a parsed structure, not the bytes the store keeps for it.
+export class DemeterNativeScriptError extends Error {
+    constructor() {
+        super('Demeter does not carry the bytes of a native reference script');
+        this.name = 'DemeterNativeScriptError';
+    }
+}
+
+/** A transaction that has to come from Koios is not available there (yet). The scan holds at its block. */
+export class DemeterTxUnavailableError extends Error {
+    constructor(txHash: string, public readonly block: DemeterBlockRef) {
+        super(`Transaction ${txHash} of block ${block.hash} (slot ${block.slot}) is not available from Koios yet`);
+        this.name = 'DemeterTxUnavailableError';
     }
 }
 
@@ -49,8 +66,10 @@ const assetQuantity = (asset: any): bigint => unwrapBigInt(asset?.quantity?.valu
 const renderAddress = (address: Uint8Array): string => {
     if (!address.length) throw new Error('Demeter returned an empty Cardano address');
     const type = address[0] >> 4;
-    if (type > 7 && type < 14) {
-        throw new Error(`Demeter returned unsupported Byron address bytes (${toHex(address).slice(0, 16)}...)`);
+    // Byron addresses have no bech32 form: Koios and the store keep them in base58.
+    if (type === 8) return bs58.encode(address);
+    if (type > 8 && type < 14) {
+        throw new Error(`Demeter returned unsupported address bytes (${toHex(address).slice(0, 16)}...)`);
     }
     const network = (address[0] & 0x0f) === 1 ? '' : '_test';
     const prefix = type >= 14 ? `stake${network}` : `addr${network}`;
@@ -83,6 +102,8 @@ const mapScript = (script: any): { bytes: string; type: string } | null => {
     switch (script?.script?.case) {
         case undefined:
             return null;
+        case 'native':
+            throw new DemeterNativeScriptError();
         case 'plutusV1':
         case 'plutusV2':
         case 'plutusV3':
@@ -160,10 +181,26 @@ const eventRef = (event: CardanoTxEvent): DemeterBlockRef => {
 
 const sameBlock = (left: DemeterBlockRef, right: DemeterBlockRef) => left.slot === right.slot && left.hash === right.hash;
 
+/** The same transaction as the block scan reads it from Koios; undefined while Koios does not have it. */
+export type ReadKoiosTx = (txHash: string, block: DemeterBlockRef) => Promise<KoiosTxInfo | undefined>;
+
+const convertOrRead = async (event: Exclude<CardanoTxEvent, { action: 'idle' }>, ref: DemeterBlockRef, readTx?: ReadKoiosTx) => {
+    try {
+        return convertDemeterTx(event.Tx, event.Block);
+    } catch (error) {
+        if (!(error instanceof DemeterNativeScriptError) || !readTx) throw error;
+        const txHash = toHex(event.Tx.hash);
+        const tx = await readTx(txHash, ref);
+        if (tx?.tx_hash !== txHash || tx.block_hash !== ref.hash) throw new DemeterTxUnavailableError(txHash, ref);
+        return tx;
+    }
+};
+
 export const consumeCompleteDemeterBlocks = async (
     events: AsyncIterable<CardanoTxEvent>,
     targetTip: ChainPoint,
-    onBlock: (block: DemeterBlock) => Promise<void>
+    onBlock: (block: DemeterBlock) => Promise<void>,
+    readTx?: ReadKoiosTx
 ): Promise<void> => {
     let pending: DemeterBlock | undefined;
     let lastCommittedHeight: number | undefined;
@@ -177,7 +214,7 @@ export const consumeCompleteDemeterBlocks = async (
             if (event.action === 'apply') {
                 const txHash = toHex(event.Tx.hash);
                 if (!seenTxs.has(txHash)) {
-                    const tx = convertDemeterTx(event.Tx, event.Block);
+                    const tx = await convertOrRead(event, ref, readTx);
                     if (tx) pending.transactions.push(tx);
                     seenTxs.add(txHash);
                 }
@@ -205,7 +242,7 @@ export const consumeCompleteDemeterBlocks = async (
         pending = { ref, transactions: [] };
         if (event.action === 'apply') {
             const txHash = toHex(event.Tx.hash);
-            const tx = convertDemeterTx(event.Tx, event.Block);
+            const tx = await convertOrRead(event, ref, readTx);
             if (tx) pending.transactions.push(tx);
             seenTxs.add(txHash);
         }
@@ -241,7 +278,8 @@ const getClients = () => {
     return clients;
 };
 
-const rawWatchEvents = async function* (
+/** The stream's events as the consumer reads them; exported for the read-only source comparison. */
+export const watchDemeterEvents = async function* (
     start: ChainPoint,
     policies: string[],
     signal: AbortSignal
@@ -290,7 +328,8 @@ export const scanDemeterBlocks = async (
     start: ChainPoint,
     policies: string[],
     timeoutMs: number,
-    onBlock: (block: DemeterBlock, targetTip: ChainPoint) => Promise<void>
+    onBlock: (block: DemeterBlock, targetTip: ChainPoint) => Promise<void>,
+    readTx?: ReadKoiosTx
 ): Promise<ChainPoint> => {
     if (!policies.length) throw new Error('Demeter scanning requires at least one policy');
     const tip = await getClients().sync.readTip();
@@ -302,9 +341,10 @@ export const scanDemeterBlocks = async (
     timer.unref?.();
     try {
         await consumeCompleteDemeterBlocks(
-            rawWatchEvents(start, policies, abort.signal),
+            watchDemeterEvents(start, policies, abort.signal),
             targetTip,
-            (block) => onBlock(block, targetTip)
+            (block) => onBlock(block, targetTip),
+            readTx
         );
         return targetTip;
     } catch (error: any) {

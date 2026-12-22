@@ -3,6 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
+import { getDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -29,16 +30,25 @@ const KOIOS_REQUEST_TIMEOUT_MS = 20_000;
 const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 
 const blockfrost = createProviderLimiter();
+// Demeter's smallest port plan allows 5 requests a second.
+// Both boxes share the port's five a second and pace themselves separately: two a second each keeps the pair under it.
+const DEMETER_MIN_INTERVAL_MS = 500;
+let demeterRestObserved = false;
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
-    const headers = {
-        project_id: process.env.BLOCKFROST_API_KEY ?? '',
-        'Content-Type': 'application/json'
-    };
+    const demeter = getDemeterRestConfig();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (demeter) headers['dmtr-api-key'] = demeter.apiKey;
+    else headers.project_id = process.env.BLOCKFROST_API_KEY ?? '';
 
-    const url = `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0/${endpointSegment}`;
+    const url = `${demeter?.baseUrl ?? `https://cardano-${NETWORK.toLowerCase()}.blockfrost.io/api/v0`}/${endpointSegment}`;
+    const paced = demeter ? { ...admission, minIntervalMs: Math.max(DEMETER_MIN_INTERVAL_MS, admission?.minIntervalMs ?? 0) } : admission;
     // An implicit redirect would dispatch outside admission and hide its wait.
-    const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
+    const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), paced);
+    if (demeter && response.ok && !demeterRestObserved) {
+        demeterRestObserved = true;
+        Logger.log({ message: 'Mainnet chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'mainnetDemeterRest.observed' });
+    }
     // Observe body hints without consuming the Response returned to callers.
     // Header registration already ran directly on the fetch promise.
     try {
@@ -193,6 +203,9 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
                 }
                 return acc;
             }, []);
+            // Demeter and Koios list the assets of one output in different orders: store one order.
+            for (const [, names] of [...handles, ...mint, ...burn]) names.sort();
+            for (const list of [handles, mint, burn]) list.sort(([a], [b]) => a.localeCompare(b));
 
             const metadata = Object.fromEntries(
                 Object.entries(t?.metadata ?? {})

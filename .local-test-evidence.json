@@ -1,6 +1,6 @@
 {
-  "commit": "ebcd9ef7115d44ee1dbe620fe15a0b30e50b8363",
+  "commit": "dae3614d6eaa07730495f58c8036f0fa6185f683",
   "result": "pass",
-  "command": "env CI=true npm test",
-  "at": "2026-12-22T20:31:32Z"
+  "command": "env CI=true npm test --prefix /var/tmp/api-sort/export",
+  "at": "2026-12-22T21:58:59Z"
 }

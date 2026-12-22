@@ -90,3 +90,17 @@ it('rejects duplicate outputs and changed stored identity', async () => {
     const sharedSource = { ...source, handles: [[policy, [target.hex, Buffer.from('sibling').toString('hex')]]] as [string, string[]][] };
     await expect(repairPreflight([target], lease(), () => stored, () => sharedSource, async () => [output])).rejects.toThrow('Source output contains an unplanned handle');
 });
+
+// A source output stored before asset lists were sorted still matches the sorted canonical read.
+// Comparing the lists in order refuses the repair as "multiple source outputs".
+it('recognises a destination stored in another asset order', async () => {
+    const beta = { name: 'beta', policy, hex: Buffer.from('beta').toString('hex') };
+    const unsorted = { ...source, handles: [[policy, [beta.hex, target.hex]]] as [string, string[]][] };
+    const stale = { ...output, id: 'stale#0', handles: [[policy, [target.hex, beta.hex]]] as [string, string[]][] };
+    const sorted = { ...unsorted, handles: [[policy, [target.hex, beta.hex]]] as [string, string[]][] };
+    const rows = [{ ...stored, utxo: unsorted.id }, { ...beta, utxo: stale.id } as StoredHandle];
+    const run = (canonical: typeof sorted) => repairPreflight([target, beta], lease(), name => rows.find(row => row.name === name) ?? null,
+        id => [unsorted, stale].find(row => row.id === id) ?? null, async () => [canonical]);
+    expect((await run(sorted)).sources).toEqual([unsorted, stale]);
+    await expect(run({ ...sorted, address: 'elsewhere' })).rejects.toThrow('multiple source outputs');
+});
