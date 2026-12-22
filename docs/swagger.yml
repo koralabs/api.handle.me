@@ -31,6 +31,41 @@ tags:
 - name: marketplace
   description: Indexed Handle marketplace listings
 paths:
+  "/stake-accounts/{network}/{address}":
+    get:
+      tags: [utils]
+      summary: Current stake account registration and pool delegation
+      description: Public chain data from Koios; this is not a general-purpose proxy. Network must match the API instance. Test networks must be selected explicitly. No client credential is required.
+      parameters:
+      - name: network
+        in: path
+        required: true
+        schema:
+          type: string
+          enum: [mainnet, preview, preprod]
+      - name: address
+        in: path
+        required: true
+        schema:
+          type: string
+          description: Bech32 CIP-30 reward address for the selected network.
+      responses:
+        '200':
+          description: Current account state; no balances or reward history are exposed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stake_address, status, delegated_pool]
+                properties:
+                  stake_address: { type: string }
+                  status: { type: string, enum: [registered, not registered] }
+                  delegated_pool: { type: string, nullable: true }
+        '400': { description: Invalid address or network mismatch. }
+        '404': { description: Provider confirms zero matching accounts; code is stake_account_not_found. }
+        '429': { description: Inbound rate limit exceeded. }
+        '502': { description: Provider error or incomplete or malformed account response. }
+        '503': { description: Provider is rate limited or the API is unavailable. }
   "/":
     get:
       tags:
