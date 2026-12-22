@@ -1,5 +1,5 @@
 import * as common from '@koralabs/kora-labs-common';
-import { AssetNameLabel, decodeAddress, EMPTY, getSlotNumberFromDate, HandleType, IndexNames, LockedLambdaReason, Logger } from '@koralabs/kora-labs-common';
+import { AssetNameLabel, bech32FromHex, decodeAddress, EMPTY, getSlotNumberFromDate, HandleType, IndexNames, LockedLambdaReason, Logger } from '@koralabs/kora-labs-common';
 import * as crypto from 'crypto';
 import * as config from '../../config';
 import * as helpers from '../../utils/helpers';
@@ -536,6 +536,8 @@ describe('HandlesRepository branch tests', () => {
         repo.updateHandleIndexes(
             {
                 ...buildUtxo(ownerTokenHex, 100, 'd87980'),
+                // A virtual datum is only applied from an approved script.
+                address: bech32FromHex('708585b4892cec81880ed30d7e80fb0ffbe15c5224b76d2cc4e3dd040d', true),
                 mint: [[policy, [ownerTokenHex]]]
             } as any,
             new Map([['tiny@root', [{ created_slot: 1, metadata: {}, txHash: 'tx' } as any]]]),
