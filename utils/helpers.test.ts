@@ -401,6 +401,12 @@ describe('helper tests', () => {
             })));
             expect(withNullPolicy.map((u) => u.id)).toEqual(result.map((u) => u.id));
             expect(withNullPolicy.map((u) => u.metadata)).toEqual(result.map((u) => u.metadata));
+
+            // A null under the Handle policy itself leaves no Handle metadata, so the 721 label is dropped.
+            const handlePolicy = koiosTransaction[0].outputs[0].asset_list[0].policy_id;
+            const withNullHandlePolicy = buildUTxOsFromKoiosTxs(koiosTransaction.map((t) => ({ ...t, metadata: { '721': { [handlePolicy]: null } } as any })));
+            expect(withNullHandlePolicy.map((u) => u.id)).toEqual(result.map((u) => u.id));
+            expect(withNullHandlePolicy.map((u) => u.metadata)).toEqual(result.map(() => ({})));
         });
     });
 

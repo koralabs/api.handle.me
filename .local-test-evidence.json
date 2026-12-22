@@ -1,6 +1,6 @@
 {
-  "commit": "4a0fb9a923073c87e92614206941ea63c9f8e73a",
+  "commit": "22c45d8aeabc0eed49fc44c0a32adf9d53ef74d1",
   "result": "pass",
-  "command": "bash /home/jesse/src/koralabs/tmp/api343-nested721.fON4sl/run-review-gate.sh",
-  "at": "2026-12-22T06:53:25Z"
+  "command": "env CI=true npm test",
+  "at": "2026-12-22T18:14:17Z"
 }
