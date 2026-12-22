@@ -12,7 +12,7 @@ import { canonicalJsonStringify } from '../../utils/helpers';
 import { CustodyUTxO, datumAssets, isDatumSource } from '../../utils/datumCustody';
 import { getSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { validateSnapshot } from '../../utils/verifiedSnapshot';
-import { getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey, getApiStagingScanPattern, getApiStagingTag, withSnapshotStage } from './keys';
+import { getApiBlockUndoKey, getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey, getApiStagingScanPattern, getApiStagingTag, withSnapshotStage } from './keys';
 
 // const glideClient = await GlideClient.createClient({
 //       addresses: [{ host: 'https://localhost', port: 6379 }],
@@ -145,6 +145,7 @@ export class RedisHandlesStore implements IApiStore {
         let deleted = 0;
         let added = 0;
         const startTime = Date.now();
+        this.clearBlockUndo();
         // iterate through UTXO_SLOT and grab the UTxOs using the slot.
         const utxoIds = (this.getValuesFromOrderedSet(IndexNames.UTXO_SLOT, 0) ?? []) as string[];
         Logger.log(`Repopulating indexes from ${utxoIds.length.toLocaleString()} UTxOs Ids`);
@@ -557,6 +558,43 @@ export class RedisHandlesStore implements IApiStore {
         );
     }
 
+    public listScannedBlocksFrom(minSlot: number): { slot: number; hash: string }[] {
+        return this.listAllScannedBlocks().filter(({ slot }) => slot >= minSlot);
+    }
+
+    // The first record for a block wins: a re-run after a crash must not record its own partial writes as "before".
+    public setBlockUndo(blockHash: string, undo: string): void {
+        this.redisClientCall('customCommand', ['HSETNX', getApiBlockUndoKey(), blockHash, undo]);
+    }
+
+    public getBlockUndo(blockHash: string): string | undefined {
+        return this.redisClientCall('hget', getApiBlockUndoKey(), blockHash)?.toString();
+    }
+
+    public removeScannedBlocks(blockHashes: string[]): void {
+        if (!blockHashes.length) return;
+        this.redisClientCall('zrem', getApiScannedBlocksKey(), blockHashes);
+        this.redisClientCall('hdel', getApiBlockUndoKey(), blockHashes);
+    }
+
+    // State changed outside block processing (repair, reindex): older records would restore stale values.
+    public clearBlockUndo(): void {
+        this.redisClientCall('del', [getApiBlockUndoKey()]);
+    }
+
+    // A stored record exactly as written; reading through the typed getters is lossy for some strings.
+    public getRawHash(index: IndexNames, key: string | number): Record<string, string> | undefined {
+        const fields = this.redisClientCall('hgetall', getApiIndexKey(index, key)) as HashDataType;
+        if (!fields?.length) return undefined;
+        return Object.fromEntries(fields.map(({ field, value }) => [field.toString(), value.toString()]));
+    }
+
+    public setRawHash(index: IndexNames, key: string | number, fields: Record<string, string>): void {
+        this.redisClientCall('del', [getApiIndexKey(index, key)]);
+        this.redisClientCall('hset', getApiIndexKey(index, key), fields);
+        if (META_INDEXES.includes(index)) this.redisClientCall('sadd', getApiIndexRootKey(index), [key]);
+    }
+
     public getScannedBlockHashesInRange(minSlot: number, maxSlot: number): Set<string> {
         const results = this.redisClientCall('zrange', getApiScannedBlocksKey(), {
             type: 'byScore',
@@ -572,9 +610,10 @@ export class RedisHandlesStore implements IApiStore {
     }
 
     public trimScannedBlocksToRecent(keep: number): void {
-        // Keep the top `keep` highest-score entries (most recent slots). ZREMRANGEBYRANK
-        // indices are 0-based; removing [0, -keep-1] leaves the last `keep` entries intact.
-        this.redisClientCall('zremRangeByRank', getApiScannedBlocksKey(), 0, -keep - 1);
+        // Keep the top `keep` highest-score entries (most recent slots). Ranks are 0-based;
+        // removing [0, -keep-1] leaves the last `keep` entries intact.
+        const old = this.redisClientCall('zrange', getApiScannedBlocksKey(), { start: 0, end: -keep - 1 }) as GlideString[] | null;
+        this.removeScannedBlocks((old ?? []).map((hash) => hash.toString()));
     }
 
     public getScoresFromOrderedSet(index: IndexNames, values: string[]): number[] {
@@ -683,7 +722,7 @@ export class RedisHandlesStore implements IApiStore {
 
     private snapshotDataRoots(): string[] {
         return [...Object.values(IndexNames).map(index => getApiIndexRootKey(index)), getApiMetricsKey(),
-            getApiMptRootHashKey(), getApiRegistryLabelsKey(), getApiScannedBlocksKey()];
+            getApiMptRootHashKey(), getApiRegistryLabelsKey(), getApiScannedBlocksKey(), getApiBlockUndoKey()];
     }
 
     // Fenced clear of every staging prefix (dead runs included); only called while holding the loader and scanner leases.
