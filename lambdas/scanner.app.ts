@@ -689,6 +689,8 @@ const getLatestChainTip = async () => {
 // rollback check costs tens of seconds in tx_info fetches across handle-free blocks for no real
 // benefit. 20 blocks matches the practical limit and keeps the periodic check sub-second.
 const DEFAULT_ROLLBACK_OFFSET = 20;
+// Cardano's rollback limit (k).
+const MAX_ROLLBACK_BLOCKS = 2160;
 
 const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_OFFSET, suppressNotify = false }: { currentSlot: number; rollbackOffset?: number; suppressNotify?: boolean }) => {
     const rbStartedAt = Date.now();
@@ -723,8 +725,50 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     const [firstBlock] = blockList;
     if (!firstBlock) return;
 
+    // Blocks we processed that are no longer canonical. A block above the provider's tip is not judged.
+    const canonicalBlockHashes = new Set(blockList.map((b) => b.hash));
+    const providerTipSlot = Math.max(...blockList.map((b) => b.slot));
+    const scanned = store.listScannedBlocksFrom(firstBlock.slot);
+    const firstOrphan = scanned.findIndex((b) => b.slot <= providerTipSlot && !canonicalBlockHashes.has(b.hash));
+    // The newest block we processed that is still on chain.
+    const fork = firstOrphan > 0 ? scanned[firstOrphan - 1] : undefined;
+    if (firstOrphan >= 0) {
+        if (!fork && rollbackOffset < MAX_ROLLBACK_BLOCKS) {
+            await processRollback({ currentSlot, rollbackOffset: MAX_ROLLBACK_BLOCKS, suppressNotify });
+            return;
+        }
+        // Undo the orphaned blocks and move the cursor back; the normal scan then replays the canonical ones.
+        const orphaned = scanned.slice(firstOrphan).map((b) => b.hash).reverse();
+        if (fork && handlesRepo.undoBlocks(orphaned)) {
+            handlesRepo.setMetrics({
+                currentBlockHash: fork.hash,
+                currentSlot: fork.slot,
+                ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
+                ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
+            });
+            Logger.log({
+                message: `Rolled back ${orphaned.length} orphaned block(s) to ${fork.hash} (slot ${fork.slot}); replaying from there.`,
+                category: suppressNotify || orphaned.length <= 20 ? LogCategory.WARN : LogCategory.NOTIFY,
+                event: 'scannerLambda.rollbackDetected'
+            });
+            return;
+        }
+    }
+
     const providerBlocks = blockList.filter((b) => b.slot <= currentSlot).sort((a, b) => a.slot - b.slot);
     if (!providerBlocks.length) return;
+
+    // After a rollback, resume from the last block we know is canonical so the replacement blocks are scanned.
+    const moveHead = () => {
+        if (firstOrphan >= 0) store.removeScannedBlocks(scanned.slice(firstOrphan).map((b) => b.hash));
+        const head = fork ?? providerBlocks[providerBlocks.length - 1];
+        handlesRepo.setMetrics({
+            currentBlockHash: head.hash,
+            currentSlot: head.slot,
+            ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
+            ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
+        });
+    };
 
     // ===== PHASE 2: Find candidates for repair =====
     // A stored UTxO may be stale in two ways:
@@ -733,8 +777,7 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     //                to a newer UTxO that the scanner missed (missed-update bug)
     // We detect (1) here via hash-set comparison. (2) is detected in Phase 4 by comparing
     // each handle's stored tx_hash against its current on-chain tx_hash from asset_utxos.
-    // Both types share the same repair path (Phase 5).
-    const canonicalBlockHashes = new Set(blockList.map((b) => b.hash));
+    // Both types share the same repair path (Phase 5). Orphans only get here when a block has no undo record.
 
     const utxoIds = store.getValuesFromOrderedSet(IndexNames.UTXO_SLOT, 0, { start: firstBlock.slot }) as string[];
     const utxos = (store.pipeline(() => {
@@ -746,13 +789,7 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
 
     if (!utxos.length) {
         // No stored UTxOs in the window — nothing to verify. Update head and return.
-        const recoveredHead = providerBlocks[providerBlocks.length - 1];
-        handlesRepo.setMetrics({
-            currentBlockHash: recoveredHead.hash,
-            currentSlot: recoveredHead.slot,
-            ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
-            ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
-        });
+        moveHead();
         return;
     }
 
@@ -820,13 +857,7 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
 
     if (!candidateHandles.size) {
         // No orphans, no missed-block activity — stored state matches canonical chain.
-        const recoveredHead = providerBlocks[providerBlocks.length - 1];
-        handlesRepo.setMetrics({
-            currentBlockHash: recoveredHead.hash,
-            currentSlot: recoveredHead.slot,
-            ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
-            ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
-        });
+        moveHead();
         return;
     }
 
@@ -908,13 +939,7 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
 
     if (!handlesToRepair.size) {
         // No repairs needed — stored state matches canonical chain.
-        const recoveredHead = providerBlocks[providerBlocks.length - 1];
-        handlesRepo.setMetrics({
-            currentBlockHash: recoveredHead.hash,
-            currentSlot: recoveredHead.slot,
-            ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
-            ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
-        });
+        moveHead();
         return;
     }
 
@@ -925,6 +950,19 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     const repairCanonicalUTxOs = canonicalHandleUTxOs
         .map((utxo) => filterUTxOToHandleNames(utxo, handlesToRepair))
         .filter((utxo): utxo is UTxOWithTxInfo => !!utxo);
+
+    // An orphaned handle is rebuilt from its owner token's canonical output. Without that output (rolled-back
+    // mint, or a provider that has not served it) nothing is changed and the cursor stays put.
+    const readOwners = new Set(repairCanonicalUTxOs.flatMap((u) => u.handles.flatMap(([policy, names]) => names.map((name) => `${policy}.${name}`))));
+    const unread = storedHandles.filter((h) => orphanedHandles.has(h.name) && !readOwners.has(`${h.policy}.${h.hex}`)).map((h) => h.name);
+    if (unread.length) {
+        Logger.log({
+            message: `Rollback repair held: no canonical owner output for ${unread.join(', ')}. State and cursor are unchanged.`,
+            category: LogCategory.ERROR,
+            event: 'scannerLambda.rollbackUnresolved'
+        });
+        return;
+    }
 
     // ===== PHASE 6: Repair =====
     const affectedStoredHandles = storedHandles.filter((h) => handlesToRepair.has(h.name));
@@ -995,7 +1033,9 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
     handlesRepo.addMintDataFromUTxOs(repairCanonicalUTxOs);
 
     // Rebuild indexes for affected handles
-    const storedHandlesMap = new Map<string, StoredHandle>(affectedStoredHandles.map((h) => [h.name, h]));
+    // The canonical outputs may be older than the orphaned state they replace, so let them apply, oldest first.
+    const storedHandlesMap = new Map<string, StoredHandle>(affectedStoredHandles.map((h) => [h.name, orphanedHandles.has(h.name) ? { ...h, updated_slot_number: 0 } : h]));
+    repairCanonicalUTxOs.sort((a, b) => a.slot - b.slot);
     const retrievedMintingData = store.pipeline(() => {
         repairHandleNames.forEach((handleName) => handlesRepo.getHandleMintingData(handleName));
     }) as Set<string>[];
@@ -1012,16 +1052,12 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
         }
     });
 
+    // The repair changed state outside block processing, so older undo records no longer match it.
+    store.clearBlockUndo();
+
     rbBreadcrumb('repair_done', `removedUtxos=${staleUtxoIds.size} addedUtxos=${repairCanonicalUTxOs.length} repairedHandles=${handlesToRepair.size}`);
 
-    // ===== PHASE 6: Update head to last canonical block at or before currentSlot =====
-    const recoveredHead = providerBlocks[providerBlocks.length - 1];
-    handlesRepo.setMetrics({
-        currentBlockHash: recoveredHead.hash,
-        currentSlot: recoveredHead.slot,
-        ...(latestBlock.hash ? { tipBlockHash: latestBlock.hash } : {}),
-        ...(latestBlock.slot > 0 ? { lastSlot: latestBlock.slot } : {})
-    });
+    moveHead();
 };
 
 const checkRollback = async () => {
@@ -1173,6 +1209,18 @@ const processScannerBlock = (
             }
         });
 
+    // A block's handle state is its NET effect: an output created and spent inside this block never
+    // survives it. Index handles only from surviving outputs — otherwise a handle moved by tx A and burned
+    // by tx B in the same block (chained migrate-then-burn, prep + burn) is re-created from A's
+    // already-spent output after its burn was applied above. Mint data still comes from EVERY output, so
+    // a handle minted and moved within one block keeps its mint metadata.
+    const spentUtxoIds = blockTxList.flatMap((tx) => tx.inputs).map((input) => `${input.tx_hash}#${input.tx_index}`);
+    const spentInBlock = new Set(spentUtxoIds);
+
+    // Before any write: a rollback of this block must be able to restore what it replaces.
+    store.recordScannedBlock(block.slot, block.id);
+    handlesRepo.recordBlockUndo(block.id, [...handleNames, ...mainBurnNames, ...labelBurns.keys()], builtUTxOs, spentUtxoIds);
+
     const burnHandles = (store.pipeline(() => {
         mainBurnNames.forEach((name) => handlesRepo.getHandle(name));
     }) as (StoredHandle | undefined)[]).filter((burned): burned is StoredHandle => !!burned);
@@ -1189,13 +1237,6 @@ const processScannerBlock = (
         });
     }
 
-    // A block's handle state is its NET effect: an output created and spent inside this block never
-    // survives it. Index handles only from surviving outputs — otherwise a handle moved by tx A and burned
-    // by tx B in the same block (chained migrate-then-burn, prep + burn) is re-created from A's
-    // already-spent output after its burn was applied above. Mint data still comes from EVERY output, so
-    // a handle minted and moved within one block keeps its mint metadata.
-    const spentUtxoIds = blockTxList.flatMap((tx) => tx.inputs).map((input) => `${input.tx_hash}#${input.tx_index}`);
-    const spentInBlock = new Set(spentUtxoIds);
     // Judge datum custody before the spent holdings are removed.
     const spentHoldings = spentUtxoIds.length ? (store.pipeline(() => spentUtxoIds.forEach((id) => handlesRepo.getUTxO(id))) as (CustodyUTxO | undefined)[]) : [];
     markUnverifiedDatums(builtUTxOs, [...spentHoldings.filter((holding): holding is CustodyUTxO => !!holding), ...builtUTxOs]);
@@ -1209,7 +1250,6 @@ const processScannerBlock = (
         tipBlockHash: tip.hash,
         lastSlot: tip.slot
     });
-    store.recordScannedBlock(block.slot, block.id);
 };
 
 // Blockfrost answers 404 for a block hash that is not on the canonical chain.

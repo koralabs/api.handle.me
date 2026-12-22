@@ -119,7 +119,7 @@ The scanner falls back to Blockfrost when Koios calls fail. If both providers ar
 
 **Recovery:**
 1. Check breadcrumb logs with `kora-logs` — they show exactly which step hung
-2. If the scanner head is stuck on an orphaned block, the hash-set rollback should self-recover on the next invocation
+2. If the scanner head is stuck on an orphaned block, the rollback check should self-recover on the next invocation. A repeating `scannerLambda.rollbackUnresolved` means it cannot (no block record and no readable canonical output): continue with step 3
 3. If self-recovery is not working, clear metrics via valkey-utility to trigger a snapshot reimport:
    ```json
    {"currentBlockHash": "", "currentSlot": "0", "lockLambdas": "", "lockLambdasTimestamp": "0"}
