@@ -46,6 +46,14 @@ export class UpdatedOwnerHandle implements UpdatedOwnerHandle {
     }
 }
 
+/** What one block changed: every touched record as it was before the block. */
+interface BlockUndo {
+    handles: { name: string; before?: Record<string, string>; isDefault: boolean }[];
+    spent: { id: string; slot: number; before: Record<string, string> }[];
+    added: string[];
+    mint: { name: string; value: string }[];
+}
+
 export class HandlesRepository {
     private store: IApiStore;
 
@@ -61,6 +69,82 @@ export class HandlesRepository {
             setHandleRegistryLabels?: (name: string, labels: string) => void;
             getAllHandleRegistryLabels?: () => Record<string, string>;
         };
+    }
+
+    // Rollback bookkeeping lives on the concrete RedisHandlesStore, like the registry hash above.
+    private get undoStore() {
+        return this.store as IApiStore & {
+            setBlockUndo: (blockHash: string, undo: string) => void;
+            getBlockUndo: (blockHash: string) => string | undefined;
+            removeScannedBlocks: (blockHashes: string[]) => void;
+            getRawHash: (index: IndexNames, key: string | number) => Record<string, string> | undefined;
+            setRawHash: (index: IndexNames, key: string | number, fields: Record<string, string>) => void;
+        };
+    }
+
+    // Call before applying a block. `names` are the handles it touches, `outputs` what it creates.
+    public recordBlockUndo(blockHash: string, names: string[], outputs: UTxOWithTxInfo[], spentIds: string[]) {
+        const handles = [...new Set(names)].map((name) => {
+            const before = this.undoStore.getRawHash(IndexNames.HANDLE, name);
+            const record = before && (this.store.getHashFromIndex(IndexNames.HANDLE, name) as StoredHandle);
+            const isDefault = !!record?.holder && !!this.store.getValuesFromIndexedSet(IndexNames.DEFAULT_HANDLE, record.holder)?.has(name);
+            return { name, before, isDefault, reference: record ? record.reference_utxo : undefined };
+        });
+        // A burn of a held datum token also drops its stored reference output.
+        const references = handles.map(({ reference }) => reference).filter((id): id is string => !!id);
+        const spent = [...new Set([...spentIds, ...references])].flatMap((id) => {
+            const before = this.undoStore.getRawHash(IndexNames.UTXO, id);
+            return before ? [{ id, slot: Number(before.slot), before }] : [];
+        });
+        const stored = new Set(spent.map(({ id }) => id));
+        const mint = [...this.buildMintDataFromUTxOs(outputs)].flatMap(([name, entries]) => {
+            const known = this.getHandleMintingData(name);
+            return entries.map((entry) => canonicalJsonStringify(entry)).filter((value) => !known?.has(value)).map((value) => ({ name, value }));
+        });
+        const undo: BlockUndo = {
+            handles: handles.map(({ name, before, isDefault }) => ({ name, before, isDefault })),
+            spent,
+            added: outputs.map(({ id }) => id).filter((id) => !stored.has(id) && !this.getUTxO(id)),
+            mint
+        };
+        this.undoStore.setBlockUndo(blockHash, JSON.stringify(undo));
+    }
+
+    // Newest block first. False, with nothing changed, unless every block has a record.
+    public undoBlocks(blockHashes: string[]): boolean {
+        const records = blockHashes.map((hash) => this.undoStore.getBlockUndo(hash));
+        if (records.some((record) => !record)) return false;
+        records.forEach((record, i) => {
+            const undo = JSON.parse(record!) as BlockUndo;
+            undo.handles.forEach((handle) => this.restoreHandle(handle));
+            undo.added.forEach((id) => {
+                this.store.removeValuesFromOrderedSet(IndexNames.UTXO_SLOT, id);
+                this.store.removeKeyFromIndex(IndexNames.UTXO, id);
+            });
+            undo.spent.forEach(({ id, slot, before }) => {
+                this.store.addValueToOrderedSet(IndexNames.UTXO_SLOT, slot, id);
+                this.undoStore.setRawHash(IndexNames.UTXO, id, before);
+            });
+            undo.mint.forEach(({ name, value }) => this.store.removeValueFromIndexedSet(IndexNames.MINT, name, value));
+            this.undoStore.removeScannedBlocks([blockHashes[i]]);
+        });
+        return true;
+    }
+
+    private restoreHandle({ name, before, isDefault }: BlockUndo['handles'][number]) {
+        const current = this.store.getHashFromIndex(IndexNames.HANDLE, name) as StoredHandle | undefined;
+        if (!before) {
+            if (current) this.removeHandle({ ...current, amount: 1 });
+            return;
+        }
+        this.undoStore.setRawHash(IndexNames.HANDLE, name, before);
+        const restored = this.store.getHashFromIndex(IndexNames.HANDLE, name) as StoredHandle;
+        if (current && current.holder !== restored.holder) this._removeHandleFromHolder(current.holder, name);
+        restored.default = isDefault;
+        this.updateHolder(restored);
+        this.save(restored, current);
+        // save() re-serializes from the typed read; put the exact record back.
+        this.undoStore.setRawHash(IndexNames.HANDLE, name, before);
     }
 
     // Drop one tracked label (001-004) from a surviving handle's registry set (a standalone label

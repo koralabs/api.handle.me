@@ -54,6 +54,8 @@ All index keys are scoped under `{api:<network>}:<IndexName>` (e.g., `{api:mainn
 - `mpt_root_hash` — cached MPT root computed from the current handle set
 - `scanned_blocks` — sorted set (score = slot, value = block hash) of every block the scanner has processed, including blocks that carried zero handle txs. `processRollback` relies on this ledger to distinguish "blocks canonical has that we genuinely missed" from "blocks we correctly scanned but stored nothing for because they had no handle activity." Deriving this from stored UTxO blockHashes would false-positive every handle-free canonical block as missed. Populated per-block inside `scan()` via `recordScannedBlock`, trimmed to the most recent 3000 entries (~16 hours of chain time) after each scan chunk loop, and restored in bulk from S3 snapshots during reimport.
 
+- `block_undo` — hash (field = block hash) of what each processed block changed; dropped together with its `scanned_blocks` entry, and entirely after a repair, reindex or snapshot restore
+
 ## Consistency Invariants
 - Scanner/index writes are synchronous by block/UTxO ordering.
 - Missing minting data during update is a hard error (scanner invariant protection).
