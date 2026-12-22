@@ -141,6 +141,14 @@ describe('datum custody', () => {
         expect(alerts).toHaveLength(2);
     });
 
+    it('answers a personalization read when the reference output is gone or carries no datum', async () => {
+        storedToday();
+        await expect(repo.getPersonalization(repo.getHandle(refName))).resolves.toBeUndefined();
+        const moved = tx([], [{ address: otherKey, asset: hexOf(AssetNameLabel.LBL_100, refName) }]);
+        for (const utxo of buildUTxOsFromKoiosTxs([{ ...moved.data, block_hash: 'a'.repeat(64), absolute_slot: ++slot }] as never)) repo.addUTxO(utxo);
+        await expect(repo.getPersonalization({ ...repo.getHandle(refName)!, reference_utxo: moved.id(0) })).resolves.toBeUndefined();
+    });
+
     it.each([['without a datum first', undefined], ['with a datum first', 'attack']])('keeps them after the holder sends the tokens on into an approved script, %s', (_label, first) => {
         const out = move([mint.id(0), mint.id(2)], otherKey, first ? attack : undefined);
         apply(out);
