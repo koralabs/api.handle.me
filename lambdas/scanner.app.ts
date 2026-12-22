@@ -7,6 +7,7 @@ import { HandlesRepository } from '../repositories/handlesRepository';
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { registerSnapshotScannerOwner, unregisterSnapshotScannerOwner } from '../utils/snapshotOwnership';
 import { isRegistryLabel } from '../utils/assetLabelRegistry';
+import { CustodyUTxO, markUnverifiedDatums } from '../utils/datumCustody';
 import { getHandlesStore } from '../stores/redis';
 import { getApiMptRebuildPendingKey, getApiScannerHeldBlockKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
 import { DemeterBlockRef, DemeterDeadlineError, DemeterRollbackError, DemeterTxUnavailableError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
@@ -980,6 +981,12 @@ const processRollback = async ({ currentSlot, rollbackOffset = DEFAULT_ROLLBACK_
         affectedStoredHandles.forEach((handle) => handlesRepo.updateHolder(handle, holdersMap));
     });
 
+    // A re-read output keeps the custody verdict its removed or stored copy had.
+    const unverified = new Set((orphanedUtxos as CustodyUTxO[]).filter((u) => u.unverified_datum).map((u) => u.id));
+    (repairCanonicalUTxOs as CustodyUTxO[]).forEach((u) => {
+        if (unverified.has(u.id) || (handlesRepo.getUTxO(u.id) as CustodyUTxO | null)?.unverified_datum) u.unverified_datum = true;
+    });
+
     // Remove stale UTxOs (orphaned + drift-source)
     if (staleUtxoIds.size) handlesRepo.removeUTxOs([...staleUtxoIds]);
 
@@ -1189,6 +1196,9 @@ const processScannerBlock = (
     // a handle minted and moved within one block keeps its mint metadata.
     const spentUtxoIds = blockTxList.flatMap((tx) => tx.inputs).map((input) => `${input.tx_hash}#${input.tx_index}`);
     const spentInBlock = new Set(spentUtxoIds);
+    // Judge datum custody before the spent holdings are removed.
+    const spentHoldings = spentUtxoIds.length ? (store.pipeline(() => spentUtxoIds.forEach((id) => handlesRepo.getUTxO(id))) as (CustodyUTxO | undefined)[]) : [];
+    markUnverifiedDatums(builtUTxOs, [...spentHoldings.filter((holding): holding is CustodyUTxO => !!holding), ...builtUTxOs]);
     const mintingData = handlesRepo.addMintDataFromUTxOs(builtUTxOs);
     handlesRepo.addUTxOsWithMintDataAndUpdateIndexes(builtUTxOs.filter((utxo) => !spentInBlock.has(utxo.id)), mintingData);
     if (spentUtxoIds.length) handlesRepo.removeUTxOs(spentUtxoIds);
