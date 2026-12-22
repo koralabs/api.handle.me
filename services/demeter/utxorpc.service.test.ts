@@ -1,5 +1,7 @@
 import { CardanoTxEvent } from '@utxorpc/sdk';
-import { consumeCompleteDemeterBlocks, convertDemeterTx, DemeterBlock, DemeterRollbackError, getDemeterConfig, isDemeterScannerEnabled } from './utxorpc.service';
+import { bech32 } from 'bech32';
+import { buildUTxOsFromKoiosTxs } from '../../utils/helpers';
+import { consumeCompleteDemeterBlocks, convertDemeterTx, DemeterBlock, DemeterRollbackError, DemeterTxUnavailableError, getDemeterConfig, isDemeterScannerEnabled } from './utxorpc.service';
 
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
 const hash = (byte: string) => bytes(byte.repeat(64));
@@ -196,5 +198,60 @@ describe('Demeter configuration', () => {
         delete process.env.DEMETER_UTXORPC_ENDPOINT;
         process.env.DEMETER_UTXORPC_API_KEY = 'secret';
         expect(() => getDemeterConfig()).toThrow('requires DEMETER_UTXORPC_ENDPOINT and DEMETER_UTXORPC_API_KEY');
+    });
+});
+
+// A Byron output from a public Mainnet transaction: its raw address bytes (tx_cbor) and the string Koios stores (tx_info).
+const byron = require('./byron-output.fixture.json') as { txHash: string; addressHex: string; koiosAddress: string };
+
+describe('Demeter and Koios records match', () => {
+    const owner = '000de140616c696365';
+    const nativeScript = { script: { case: 'native', value: {} } };
+    const output = (extra: Record<string, unknown> = {}) => ({ address, coin: coin(3_000_000n), assets: [{ policyId: bytes(policy), assets: [{ name: bytes(owner), ...quantity(1n) }] }], ...extra });
+    const streamed = (byte: string, outputs: object[]) => tx(byte, { outputs, mint: [], referenceInputs: [], auxiliary: undefined });
+    const koiosTx = (byte: string, blockByte: string, bech32Address: string, referenceScript: object | null = null) => ({
+        tx_hash: byte.repeat(64), block_hash: blockByte.repeat(64), block_height: 50, absolute_slot: 100,
+        inputs: [{ tx_hash: 'a'.repeat(64), tx_index: 2 }], reference_inputs: [], assets_minted: [], metadata: {},
+        outputs: [{
+            tx_hash: byte.repeat(64), tx_index: 0, value: '3000000', datum_hash: null, stake_addr: null, payment_addr: { bech32: bech32Address, cred: '' },
+            asset_list: [{ policy_id: policy, asset_name: owner, quantity: '1', decimals: 0, fingerprint: '' }], inline_datum: null, reference_script: referenceScript
+        }]
+    });
+    const applyTx = (slot: number, height: number, blockByte: string, value: object) => ({ action: 'apply', Block: block(slot, height, blockByte), Tx: value }) as unknown as CardanoTxEvent;
+    const run = async (items: CardanoTxEvent[], readTx?: Parameters<typeof consumeCompleteDemeterBlocks>[3]) => {
+        const committed: DemeterBlock[] = [];
+        const error = await consumeCompleteDemeterBlocks(events(items), { slot: 160, hash: '4'.repeat(64) }, async (b) => { committed.push(b); }, readTx).then(() => undefined, (e) => e);
+        return { committed, error };
+    };
+    const tipEvent = idle(160, 52, '4');
+
+    it('writes a Byron address as Koios does, giving the same stored record', () => {
+        const converted = convertDemeterTx(streamed('1', [output({ address: bytes(byron.addressHex) })]), block(100, 50, '2'))!;
+        expect(converted.outputs[0].payment_addr.bech32).toBe(byron.koiosAddress);
+        expect(buildUTxOsFromKoiosTxs([converted])).toEqual(buildUTxOsFromKoiosTxs([koiosTx('1', '2', byron.koiosAddress) as never]));
+    });
+
+    it('reads each transaction with a native reference script from Koios, in block order', async () => {
+        const script = { type: 'timelock', bytes: '8200581c' + '11'.repeat(28) };
+        const rendered = bech32.encode('addr_test', bech32.toWords(address), 150);
+        const records = Object.fromEntries(['1', '3'].map((byte) => [byte.repeat(64), koiosTx(byte, '2', rendered, script)]));
+        const reads: string[] = [];
+        const { committed, error } = await run(
+            [applyTx(100, 50, '2', streamed('1', [output({ script: nativeScript })])), applyTx(100, 50, '2', streamed('3', [output({ script: nativeScript })])), idle(140, 51, '3'), tipEvent],
+            async (txHash) => { reads.push(txHash); return records[txHash] as never; });
+        expect(error).toBeUndefined();
+        expect(reads).toEqual(['1'.repeat(64), '3'.repeat(64)]);
+        expect(buildUTxOsFromKoiosTxs(committed[0].transactions)).toEqual(buildUTxOsFromKoiosTxs(Object.values(records) as never));
+        expect(committed[0].transactions[0].outputs[0].reference_script).toEqual(script);
+    });
+
+    it('commits nothing of a block whose transaction Koios cannot give, and never invents the script without a reader', async () => {
+        const items = [idle(90, 49, '1'), applyTx(100, 50, '2', streamed('1', [output({ script: nativeScript })])), idle(140, 51, '3'), tipEvent];
+        for (const readTx of [async () => undefined, async () => koiosTx('1', '9', 'elsewhere') as never]) {
+            const { committed, error } = await run(items, readTx);
+            expect(error).toBeInstanceOf(DemeterTxUnavailableError);
+            expect(committed.map((b) => b.ref.height)).toEqual([49]);
+        }
+        expect((await run(items)).error.message).toContain('native reference script');
     });
 });

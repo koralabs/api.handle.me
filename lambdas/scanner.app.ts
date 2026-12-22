@@ -8,8 +8,8 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { registerSnapshotScannerOwner, unregisterSnapshotScannerOwner } from '../utils/snapshotOwnership';
 import { isRegistryLabel } from '../utils/assetLabelRegistry';
 import { getHandlesStore } from '../stores/redis';
-import { getApiMptRebuildPendingKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
-import { DemeterDeadlineError, DemeterRollbackError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
+import { getApiMptRebuildPendingKey, getApiScannerHeldBlockKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
+import { DemeterBlockRef, DemeterDeadlineError, DemeterRollbackError, DemeterTxUnavailableError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
 import { blockfrostApiCall, buildUTxOsFromKoiosTxs, defaultKoiosSettings, fetchBlockfrostDatumCbor, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo, fetchKoios, fetchPaginatedResults } from '../utils/helpers';
 import { isRequestDeadlineError, RequestDeadlineError } from '../utils/requestDeadline';
 import { buildAndStoreMptRootHash, getChainMintingDataRootHash } from '../utils/snapshotVerification';
@@ -1212,6 +1212,34 @@ const isCanonicalBlockHash = async (hash: string): Promise<boolean | undefined> 
 // Mean Cardano block interval (active slot coefficient 0.05) — used only to size a rollback window.
 const AVERAGE_SLOTS_PER_BLOCK = 20;
 
+// Held ticks on one block before it is reported: at the 2-minute schedule, about ten minutes.
+const KOIOS_TX_WARN_AFTER_TICKS = 5;
+
+// The one Koios read a streamed block can need. Any failure holds the scan at that block; the count makes a lasting one visible once.
+const readKoiosTx = async (txHash: string, block: DemeterBlockRef): Promise<KoiosTxInfo | undefined> => {
+    const reportHold = () => {
+        const key = getApiScannerHeldBlockKey(block.hash);
+        const ticks = Number(store.redisClientCall('customCommand', ['INCR', key]));
+        store.redisClientCall('customCommand', ['EXPIRE', key, '86400']);
+        if (ticks === KOIOS_TX_WARN_AFTER_TICKS) {
+            Logger.log({
+                message: `Scanner has held at block ${block.hash} (slot ${block.slot}) for ${ticks} runs: transaction ${txHash} is not available from Koios`,
+                category: LogCategory.WARN,
+                event: 'scannerLambda.koiosTxHeld'
+            });
+        }
+    };
+    let tx: KoiosTxInfo | undefined;
+    try {
+        [tx] = await getBatchedTxInfo([txHash]);
+    } catch (error) {
+        reportHold();
+        throw error;
+    }
+    if (tx?.tx_hash !== txHash || tx.block_hash !== block.hash) reportHold();
+    return tx;
+};
+
 const scanWithDemeter = async (metrics: ReturnType<HandlesRepository['getMetrics']>, scanBreadcrumb: (step: string, extra?: string) => void) => {
     const start = {
         slot: Number(metrics.currentSlot ?? 0),
@@ -1233,13 +1261,13 @@ const scanWithDemeter = async (metrics: ReturnType<HandlesRepository['getMetrics
                 demeterBlock.transactions,
                 { hash: targetTip.hash, slot: targetTip.slot }
             );
-        });
+        }, readKoiosTx);
     } catch (error) {
         if (isRequestDeadlineError(error)) throw error;
         // A resume point on an orphaned fork makes Demeter cancel WatchTx instead of emitting `undo`,
         // so without this the scanner retries the same dead cursor forever (preprod stalled
         // 2026-09-21 -> 09-24 while /health said "current"). Route it into canonical rollback.
-        if (!(error instanceof DemeterDeadlineError) && !(error instanceof DemeterRollbackError) && (await isCanonicalBlockHash(start.hash)) === false) {
+        if (!(error instanceof DemeterDeadlineError) && !(error instanceof DemeterRollbackError) && !(error instanceof DemeterTxUnavailableError) && (await isCanonicalBlockHash(start.hash)) === false) {
             throw new DemeterRollbackError({ slot: start.slot, hash: start.hash, height: 0 });
         }
         throw error;
@@ -1461,6 +1489,14 @@ const scan = async () => {
                 message: `${error.message}. Pausing this invocation — next invocation will resume from the last complete block.`,
                 category: LogCategory.INFO,
                 event: 'scannerLambda.demeterDeadlineReached'
+            });
+            return false;
+        }
+        if (error instanceof DemeterTxUnavailableError) {
+            Logger.log({
+                message: `${error.message}. Holding at the block before it.`,
+                category: LogCategory.INFO,
+                event: 'scannerLambda.koiosTxPending'
             });
             return false;
         }
