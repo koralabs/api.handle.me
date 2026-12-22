@@ -74,11 +74,12 @@ const setup = () => {
             return Number(kv.get(key));
         }),
         getIndexSchemaVersion: () => 1, getUTxOSchemaVersion: () => 1, recordScannedBlock: jest.fn(), trimScannedBlocksToRecent: jest.fn(),
-        getKeysFromIndex: () => [], getMptRootHash: () => undefined, setMptRootHash: jest.fn(), getValuesFromOrderedSet: () => []
+        getKeysFromIndex: () => [], getMptRootHash: () => undefined, setMptRootHash: jest.fn(), getValuesFromOrderedSet: () => [],
+        listScannedBlocksFrom: () => [], removeScannedBlocks: jest.fn(), clearBlockUndo: jest.fn()
     };
     const repo = {
         getMetrics: () => ({ ...metrics }), setMetrics: (next: object) => Object.assign(metrics, next),
-        addMintDataFromUTxOs: () => new Map(), addUTxOsWithMintDataAndUpdateIndexes: (utxos: any[]) => stored.push(...utxos), removeUTxOs: jest.fn(), getHandle: jest.fn(), removeHandle: jest.fn()
+        addMintDataFromUTxOs: () => new Map(), addUTxOsWithMintDataAndUpdateIndexes: (utxos: any[]) => stored.push(...utxos), removeUTxOs: jest.fn(), getHandle: jest.fn(), removeHandle: jest.fn(), recordBlockUndo: jest.fn()
     };
     let scanner: any;
     const logs: { event?: string; message: string; category?: string }[] = [];

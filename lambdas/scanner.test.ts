@@ -179,7 +179,10 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
         addScannedBlocks: jest.fn(),
         getScannedBlockHashesInRange: jest.fn().mockReturnValue(new Set<string>()),
         listAllScannedBlocks: jest.fn().mockReturnValue([]),
-        trimScannedBlocksToRecent: jest.fn()
+        trimScannedBlocksToRecent: jest.fn(),
+        listScannedBlocksFrom: jest.fn().mockReturnValue([]),
+        removeScannedBlocks: jest.fn(),
+        clearBlockUndo: jest.fn()
     };
 
     const handlesRepo = {
@@ -188,6 +191,8 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
         addUTxO: jest.fn(),
         addUTxOsWithMintData: jest.fn(),
         addUTxOsWithMintDataAndUpdateIndexes: jest.fn(),
+        recordBlockUndo: jest.fn(),
+        undoBlocks: jest.fn().mockReturnValue(false),
         getHandle: jest.fn(),
         getHandleMintingData: jest.fn(),
         getMetrics: jest.fn().mockReturnValue({
