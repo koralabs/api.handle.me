@@ -1,0 +1,7 @@
+{
+    "source": "Koios mainnet tx_info and tx_cbor, recorded 2026-12-22",
+    "txHash": "7c326eda3caff8b2bc2e29e80f5cd27d9dd22d4b43a587ad56fba25ab16943c0",
+    "outputIndex": 1,
+    "addressHex": "82d818584283581cdcbc860035fb0797b57f8e50276496df68c0f982113906f80efea0ffa101581e581c8e2ac67f1675861b67a0b5b5f7ec52d458022b242d7bcfa1c0345b73001a091fb092",
+    "koiosAddress": "DdzFFzCqrht8fBdyXDNnKLskq9zwjHDDkhs4YoSYEomGrzsQhrDpcFmgt7J3zpGCZe1YDdk5MzK4tNZeU9D9USmccNeeZx3pkBPh62iV"
+}

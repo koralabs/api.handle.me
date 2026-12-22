@@ -74,6 +74,7 @@ Reading Handle state directly from chain providers for every request is expensiv
 - API side may use async operations
 - Store-first serving model returns `202` while still catching up
 - Scheduled scanning can use managed Demeter UTxORPC without locally hosting cardano-node or Ogmios
+- On Mainnet, selecting Demeter scanning also serves every Blockfrost-compatible chain read from Demeter, so the API and scanner need no hosted Blockfrost. Removing the setting goes back with the same index.
 - Chain ingestion must preserve every Handle-policy touch, complete-block ordering, datum/script/metadata fidelity, and rollback-safe cursor semantics
 - Deployment targets include local Docker/Node and self-hosted box functions; AWS Lambda/ALB deployment is retired
 - Deployment orchestration is owned by the box workflow and the sibling `adahandle-deployments` build scripts
