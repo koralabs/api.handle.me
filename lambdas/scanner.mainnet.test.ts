@@ -79,7 +79,7 @@ const setup = (env: Record<string, string | undefined> = {}) => {
 };
 
 describe('Mainnet scanner with SCANNER_CHAIN_SOURCE=demeter', () => {
-    it('reads chain REST from Demeter only, at most five a second, and resolves a streamed datum hash', async () => {
+    it('reads chain REST from Demeter only, at most two a second, and resolves a streamed datum hash', async () => {
         const { scan, calls, hosts, metrics, stored } = setup();
         await scan();
         await scan();
@@ -87,10 +87,10 @@ describe('Mainnet scanner with SCANNER_CHAIN_SOURCE=demeter', () => {
         const rest = calls.filter((c) => c.host === DEMETER);
         expect(rest.every((c) => c.headers['dmtr-api-key'] === 'rest-key' && c.headers.project_id === undefined)).toBe(true);
         expect(rest.length).toBeGreaterThan(1);
-        rest.slice(1).forEach((c, i) => expect(c.at - rest[i].at).toBeGreaterThanOrEqual(190));
+        rest.slice(1).forEach((c, i) => expect(c.at - rest[i].at).toBeGreaterThanOrEqual(490));
         expect(stored[0].datum).toBe('d87980');
         expect([metrics.currentSlot, metrics.currentBlockHash]).toEqual([100, hashOf('a')]);
-    });
+    }, 20_000);
 
     it.each([
         ['the tip cannot be read', { currentSlot: 90 }, (path: string) => (path === '/blocks/latest' ? new Response('{}', { status: 500 }) : undefined), 'scannerLambda.chainTipUnavailable', false],

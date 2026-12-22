@@ -31,7 +31,8 @@ const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 
 const blockfrost = createProviderLimiter();
 // Demeter's smallest port plan allows 5 requests a second.
-const DEMETER_MIN_INTERVAL_MS = 200;
+// Both boxes share the port's five a second and pace themselves separately: two a second each keeps the pair under it.
+const DEMETER_MIN_INTERVAL_MS = 500;
 let demeterRestObserved = false;
 
 export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {

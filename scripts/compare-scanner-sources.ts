@@ -5,7 +5,8 @@
 //
 // One stream over recent blocks nominates COMPARE_HANDLE_BLOCKS (100) blocks with Handle transactions, and COMPARE_ORDINARY_BLOCKS
 // (100) of the others are sampled. Every transaction of each picked block is read from Koios, so a missed or extra one shows.
-// One request per COMPARE_INTERVAL_MS (1000), at most COMPARE_MAX_REQUESTS (200). A refusal or stated wait stops it.
+// One request per COMPARE_INTERVAL_MS (1000), at most COMPARE_MAX_REQUESTS (200), every HTTP attempt counted. The first failed
+// request or stated wait ends the run. COMPARE_DUMP=1 also prints what was read, to re-compare without reading again.
 import 'dotenv/config';
 import { isDeepStrictEqual } from 'node:util';
 import { HANDLE_POLICIES, Network, NETWORK } from '@koralabs/kora-labs-common';
@@ -23,24 +24,53 @@ const MAX_REQUESTS = number('COMPARE_MAX_REQUESTS', 200);
 const STREAM_TIMEOUT_MS = 300_000;
 const policies = Object.keys(HANDLE_POLICIES[NETWORK.toLowerCase() as Network] ?? {});
 
-const used: Record<string, number> = { demeterRest: 0, demeterStream: 0, koios: 0 };
-let lastRequest = 0;
-const paced = async <T>(source: keyof typeof used, request: () => Promise<T>): Promise<T> => {
-    const total = Object.values(used).reduce((a, b) => a + b, 0);
-    if (total >= MAX_REQUESTS) throw new Error(`Request budget of ${MAX_REQUESTS} is used up`);
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, lastRequest + INTERVAL_MS - Date.now())));
-    lastRequest = Date.now();
-    used[source]++;
-    return request();
+const used = { demeterRest: 0, demeterStream: 0, koios: 0 };
+const report = { network: NETWORK, handleBlocks: 0, ordinaryBlocks: 0, transactions: 0, utxos: 0, mismatches: [] as { height: number; fields: string[]; differences: unknown }[], stopped: '', requests: used };
+const json = (value: unknown, space?: number) => JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? v.toString() : v), space);
+const dump = (kind: string, value: unknown) => { if (process.env.COMPARE_DUMP === '1') console.log(`DATA ${json({ kind, value })}`); };
+
+/** Printed once. After it nothing more is sent, so no retry or wait can call again. */
+let finished = false;
+const finish = (stopped = '') => {
+    if (finished) return;
+    finished = true;
+    report.stopped = stopped;
+    const code = stopped ? 1 : report.mismatches.length ? 2 : 0;
+    process.stdout.write(`REPORT ${json(report, 2)}\n`, () => process.exit(code));
+};
+const stop = (reason: string): never => {
+    finish(reason);
+    throw new Error(reason);
 };
 
-const koios = <T>(path: string, body?: Record<string, unknown>) =>
-    paced('koios', () => fetchKoios(path, body ? 'POST' : 'GET', body && JSON.stringify(body)) as Promise<T>);
-const rest = <T>(path: string) => paced('demeterRest', async () => {
-    const response = await blockfrostApiCall(path);
-    if (!response.ok) throw new Error(`Demeter REST ${path}: ${response.status}`);
-    return response.json() as Promise<T>;
-});
+let lastRequest = 0;
+const admit = async (source: keyof typeof used) => {
+    const slot = Math.max(Date.now(), lastRequest + INTERVAL_MS);
+    lastRequest = slot;
+    await new Promise((resolve) => setTimeout(resolve, slot - Date.now()));
+    if (finished) throw new Error('The run has ended');
+    if (used.demeterRest + used.demeterStream + used.koios >= MAX_REQUESTS) stop(`Request budget of ${MAX_REQUESTS} is used up`);
+    used[source]++;
+};
+
+const statedWait = (headers: Headers) =>
+    ['retry-after', 'x-ratelimit-reset-after', 'ratelimit-reset-after'].find((name) => headers.has(name)) ??
+    ['x-ratelimit-remaining', 'ratelimit-remaining'].find((name) => headers.get(name)?.trim() === '0');
+
+const send = global.fetch;
+global.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input));
+    await admit(url.hostname.endsWith('koios.rest') ? 'koios' : 'demeterRest');
+    const headers = new Headers(init?.headers);
+    headers.set('user-agent', 'kora-compare/1.0');
+    const response = await send(input, { ...init, headers }).catch((error: Error) => stop(`${url.hostname}${url.pathname}: ${error.message}`));
+    const wait = statedWait(response.headers);
+    if (!response.ok || wait) stop(`${url.hostname}${url.pathname}: ${response.status}${wait ? ` with ${wait}: ${response.headers.get(wait)}` : ''}`);
+    return response;
+}) as typeof fetch;
+
+const koios = <T>(path: string, body?: Record<string, unknown>) => fetchKoios(path, body ? 'POST' : 'GET', body && JSON.stringify(body)) as Promise<T>;
+const rest = async <T>(path: string) => (await blockfrostApiCall(path)).json() as Promise<T>;
 const chunks = <T>(items: T[], size: number) => Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 
 type Point = { slot: number; hash: string; height: number };
@@ -48,7 +78,8 @@ const koiosTxs = async (hashes: string[]) => (await chunks(hashes, 35).reduce<Pr
     [...await all, ...await koios<KoiosTxInfo[]>('tx_info', { _tx_hashes: batch, ...defaultKoiosSettings })], Promise.resolve([])));
 
 /** The blocks the stream gives after `from`, until enough of them hold Handle transactions or `lastHeight` is reached. */
-const streamBlocks = (from: Point, lastHeight: number) => paced('demeterStream', async () => {
+const streamBlocks = async (from: Point, lastHeight: number) => {
+    await admit('demeterStream');
     const blocks: DemeterBlock[] = [];
     const done = new Error('done');
     const abort = new AbortController();
@@ -67,7 +98,7 @@ const streamBlocks = (from: Point, lastHeight: number) => paced('demeterStream',
         abort.abort();
     }
     return blocks;
-});
+};
 
 const touchesHandles = (tx: KoiosTxInfo) => [...tx.assets_minted ?? [], ...tx.outputs.flatMap((o) => o.asset_list ?? []),
     ...(tx.inputs as { asset_list?: { policy_id: string }[] }[]).flatMap((i) => i.asset_list ?? [])].some((a) => policies.includes(a.policy_id));
@@ -89,7 +120,8 @@ const datumsFor = async (txs: KoiosTxInfo[]) => {
     return found;
 };
 
-const report = { network: NETWORK, handleBlocks: 0, ordinaryBlocks: 0, transactions: 0, utxos: 0, mismatches: [] as { height: number; fields: string[] }[], stopped: '', requests: used };
+/** The entries only one side has, so a mismatch can be read from the report. */
+const only = (a: unknown[], b: unknown[]) => a.filter((x) => !b.some((y) => isDeepStrictEqual(x, y))).slice(0, 5);
 
 const main = async () => {
     // Without the Demeter setting the REST helper would read hosted Blockfrost and prove nothing.
@@ -115,10 +147,14 @@ const main = async () => {
     }
 
     const txRows: { block_hash: string; tx_hash: string }[] = [];
-    for (const batch of chunks(picked.map((b) => b.ref.hash), 30)) txRows.push(...await koios<typeof txRows>('block_txs', { _block_hashes: batch }));
+    for (const batch of chunks(picked.map((b) => b.ref.hash), 20)) txRows.push(...await koios<typeof txRows>('block_txs', { _block_hashes: batch }));
     const all = await koiosTxs(txRows.map((r) => r.tx_hash));
     const expected = all.filter(touchesHandles);
     const datums = await datumsFor([...picked.flatMap((b) => b.transactions), ...expected]);
+    for (const block of picked) dump('stream', block);
+    dump('listed', [...listed.values()]);
+    dump('koios', all);
+    dump('datums', [...datums]);
 
     for (const { ref, transactions } of picked) {
         const complete = all.filter((t) => t.block_height === ref.height);
@@ -126,7 +162,11 @@ const main = async () => {
         const fields = (Object.keys(stream) as (keyof typeof stream)[]).filter((key) => !isDeepStrictEqual(stream[key], scan[key])) as string[];
         if (listed.get(ref.height)?.hash !== ref.hash) fields.push('block hash');
         if (complete.length !== listed.get(ref.height)?.tx_count) fields.push('Koios transaction count');
-        if (fields.length) report.mismatches.push({ height: ref.height, fields });
+        if (fields.length) {
+            const differences = Object.fromEntries((Object.keys(stream) as (keyof typeof stream)[]).filter((key) => fields.includes(key))
+                .map((key) => [key, { streamOnly: only(stream[key], scan[key]), koiosOnly: only(scan[key], stream[key]) }]));
+            report.mismatches.push({ height: ref.height, fields, differences });
+        }
         report.transactions += scan.transactions.length;
         report.utxos += scan.utxos.length;
     }
@@ -134,9 +174,4 @@ const main = async () => {
     report.ordinaryBlocks = ordinary.length;
 };
 
-main()
-    .catch((error) => { report.stopped = (error as Error).message; process.exitCode = 1; })
-    .finally(() => {
-        console.log(JSON.stringify(report, null, 2));
-        if (report.mismatches.length && !process.exitCode) process.exitCode = 2;
-    });
+main().then(() => finish()).catch((error: Error) => finish(report.stopped || error.message));
