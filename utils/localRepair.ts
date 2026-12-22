@@ -3,7 +3,7 @@ import { buildHolderInfo, getPaymentKeyHash, IndexNames, LockedLambdaReason, typ
 import { HandlesRepository } from '../repositories/handlesRepository';
 import { RedisHandlesStore } from '../stores/redis';
 import { getApiCacheKey, getApiIndexRootKey, getApiLocalRepairEpochKey, getApiLocalRepairJournalKey, getApiMetricsKey, getApiMptRebuildPendingKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
-import { repairPreflight, type RepairOutput, type RepairTarget } from './repairPreflight';
+import { repairPreflight, sameAssets, type RepairOutput, type RepairTarget } from './repairPreflight';
 import { buildAndStoreMptRootHash } from './snapshotVerification';
 import { createKoiosRepairReader } from './koiosRepairReader';
 import { localRepairGate } from './localRepairReaderGate';
@@ -111,7 +111,7 @@ export async function localRepair(
         const recoveryOutputs = [...(journal?.recoveryOutputs ?? [])];
         for (const { id, address, handles } of outputs) {
             const recorded = recoveryOutputs.find(output => output.id === id);
-            if (recorded && (recorded.address !== address || JSON.stringify(recorded.handles) !== JSON.stringify(handles))) throw new Error('Recorded repair output changed');
+            if (recorded && (recorded.address !== address || !sameAssets(recorded.handles, handles))) throw new Error('Recorded repair output changed');
             if (!recorded) recoveryOutputs.push({ id, address, handles });
         }
         const undoImages: UndoImages | undefined = journal ? journal.undoImages : {

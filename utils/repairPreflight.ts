@@ -4,6 +4,9 @@ import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 
 export interface RepairTarget { name: string; policy: string; hex: string; storedHex?: string }
 export interface RepairOutput { id: string; address: string; handles: [string, string[]][] }
+// Outputs stored before the builder sorted asset lists keep their source's order, so compare the assets, not the order.
+const assetSet = (handles: RepairOutput['handles']) => JSON.stringify(handles.map(([policy, assets]) => [policy, [...assets].sort()]).sort());
+export const sameAssets = (a: RepairOutput['handles'], b: RepairOutput['handles']) => assetSet(a) === assetSet(b);
 interface Lease {
     acquire(owner: string): boolean;
     renew(owner: string): boolean;
@@ -46,7 +49,7 @@ export async function repairPreflight(
         const verifyOutputs = (outputs: RepairOutput[], kind: 'Source' | 'Canonical') => {
             const found = new Map<string, RepairOutput[]>();
             const outputIds = new Set<string>();
-            const isKnownDestination = (output: RepairOutput) => [...recoveryOutputs, ...second].some(recorded => recorded.id === output.id && recorded.address === output.address && JSON.stringify(recorded.handles) === JSON.stringify(output.handles));
+            const isKnownDestination = (output: RepairOutput) => [...recoveryOutputs, ...second].some(recorded => recorded.id === output.id && recorded.address === output.address && sameAssets(recorded.handles, output.handles));
             for (const output of outputs) {
                 if (!output.id || !output.address || outputIds.has(output.id)) throw new Error(`Invalid or duplicate ${kind.toLowerCase()} output`);
                 outputIds.add(output.id);
