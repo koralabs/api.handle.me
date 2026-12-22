@@ -1212,6 +1212,12 @@ const isCanonicalBlockHash = async (hash: string): Promise<boolean | undefined> 
 // Mean Cardano block interval (active slot coefficient 0.05) — used only to size a rollback window.
 const AVERAGE_SLOTS_PER_BLOCK = 20;
 
+// Preprod only: when the chain cannot be read definitely, change nothing and let a later invocation retry.
+const holdScan = (event: string, reason: string) => {
+    Logger.log({ message: `${reason}. Holding the scan at the stored cursor.`, category: LogCategory.WARN, event });
+    return false;
+};
+
 const scanWithDemeter = async (metrics: ReturnType<HandlesRepository['getMetrics']>, scanBreadcrumb: (step: string, extra?: string) => void) => {
     const start = {
         slot: Number(metrics.currentSlot ?? 0),
@@ -1263,14 +1269,20 @@ const scan = async () => {
     handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.SCANNING, lockLambdasTimestamp: Date.now() });
     try {
         if (isDemeterScannerEnabled()) {
+            const holdsWhenUnknown = NETWORK.toLowerCase() === 'preprod';
             const tip = await getLatestChainTip();
+            // An unreadable tip is an unknown gap, not a zero gap.
+            if (holdsWhenUnknown && !tip?.slot) return holdScan('scannerLambda.chainTipUnavailable', 'Unable to read the chain tip');
             const gap = tip?.slot ? tip.slot - startingCurrentSlot : 0;
             if (gap <= DEMETER_MAX_RESUME_SLOTS) {
                 await scanWithDemeter(metrics, scanBreadcrumb);
                 return;
             }
             // An orphaned cursor needs the deep-gap rollback, not a forward block scan.
-            if ((await isCanonicalBlockHash(`${metrics.currentBlockHash ?? ''}`)) === false) {
+            const canonical = await isCanonicalBlockHash(`${metrics.currentBlockHash ?? ''}`);
+            // Only a 200 confirms the cursor; any answer but 200 or 404 is not proof either way.
+            if (holdsWhenUnknown && canonical === undefined) return holdScan('scannerLambda.cursorUnconfirmed', 'Unable to confirm the cursor block is canonical');
+            if (canonical === false) {
                 throw new DemeterRollbackError({ slot: startingCurrentSlot, hash: `${metrics.currentBlockHash ?? ''}`, height: 0 });
             }
             scanBreadcrumb('demeter_catchup_via_blocks', `gap=${gap} slots > ${DEMETER_MAX_RESUME_SLOTS}`);

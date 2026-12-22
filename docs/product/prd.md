@@ -75,6 +75,7 @@ Reading Handle state directly from chain providers for every request is expensiv
 - Store-first serving model returns `202` while still catching up
 - Scheduled scanning can use managed Demeter UTxORPC without locally hosting cardano-node or Ogmios
 - Chain ingestion must preserve every Handle-policy touch, complete-block ordering, datum/script/metadata fidelity, and rollback-safe cursor semantics
+- Preprod compatibility REST reads must use Demeter with no hosted Blockfrost fallback, and an unreadable chain tip or unconfirmed cursor must hold the scanner rather than count as no gap or canonical
 - Deployment targets include local Docker/Node and self-hosted box functions; AWS Lambda/ALB deployment is retired
 - Deployment orchestration is owned by the box workflow and the sibling `adahandle-deployments` build scripts
 - GitHub Actions runs unit tests only. Integration/e2e, browser and user-journey tests run locally against isolated fixtures, never in Actions. [Verification contract](../spec/spec.md#verification).
