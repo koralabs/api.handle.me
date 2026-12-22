@@ -295,3 +295,7 @@ See `site.env` for the operator-facing glossary. Commonly used ones include:
 
 ## Note: Swagger File Location
 `app.ts` serves Swagger UI from a `./swagger.yml` file path at runtime. This repo maintains the OpenAPI spec at `docs/swagger.yml`; deployments should ensure the runtime file is present/packaged appropriately.
+
+## Reference and virtual datum sources
+
+A datum on a reference (`LBL_100`) or virtual (`LBL_000`) token is applied only when the token is held at a script listed in `utils/datumCustody.ts` (Mainnet; other networks are not yet listed). A token arriving from an unlisted holding stays unapplied even at a listed script (`unverified_datum` on the output), including within one block. Otherwise the handle keeps its last applied values and pointers, the last applied output stays stored so reindex and snapshot replay reproduce them, the record is marked `unverified_datum`, and one `handle.unverifiedDatum` error is logged per handle (a reindex or snapshot replay logs one summary instead). A rebuild from unspent outputs alone cannot recompute those values: a virtual SubHandle then stays taken with no address, never the holder's.
