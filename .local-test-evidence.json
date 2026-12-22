@@ -1,6 +1,0 @@
-{
-  "commit": "39e504e2616adc29cf02383f74c8836518dd43bb",
-  "result": "pass",
-  "command": "bash -c NETWORK=preview ./.github/scripts/test-deploy-env-guard.sh && ./node_modules/.bin/eslint --max-warnings=0 . && npm run test:unit && npm run test:e2e && ./node_modules/.bin/tsc --noEmit && npm_config_offline=true npm_config_audit=false npm_config_fund=false npm run build:lambda",
-  "at": "2026-12-21T21:02:40Z"
-}
