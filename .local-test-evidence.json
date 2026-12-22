@@ -1,6 +1,6 @@
 {
-  "commit": "ebcd9ef7115d44ee1dbe620fe15a0b30e50b8363",
+  "commit": "6b3bc08dc3b5e95866faa350f1527074278105a9",
   "result": "pass",
-  "command": "env CI=true npm test",
-  "at": "2026-12-22T20:31:32Z"
+  "command": "env CI=true npm test --prefix /var/tmp/api-mainnet-scanner/export",
+  "at": "2026-12-22T21:14:34Z"
 }
