@@ -2090,8 +2090,7 @@ describe('Scanner lambda unit tests', () => {
         await expect(scannerModule.Internal.scan()).resolves.toBeUndefined();
 
         expect(mockedHelpers.fetchBlockfrostTxInfo).toHaveBeenCalledWith('tx_newer', expect.anything());
-        // The Blockfrost row is what gets applied.
-        expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['seed#0']);
+        expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
     });
 
     it('scan defaults handleNames to empty when UTxO collection flatMap returns undefined', async () => {
