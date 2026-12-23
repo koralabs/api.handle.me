@@ -221,7 +221,7 @@ const setup = ({ whitelistedApiKeys = 'allowed-key' }: { whitelistedApiKeys?: st
     mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
     mockedHelpers.fetchKoios.mockResolvedValue([] as never);
     mockedHelpers.fetchBlockfrostTxHashes.mockResolvedValue([] as never);
-    mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: '', block_hash: '', block_height: 0, absolute_slot: 0, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+    mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: '', block_hash: '', block_height: 0, absolute_slot: 0, inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
     mockedHelpers.fetchBlockfrostDatumCbor.mockResolvedValue(null as never);
     mockedDemeter.isDemeterScannerEnabled.mockReturnValue(false);
     mockedGetHandleNameFromAssetName.mockImplementation((assetName: string) => ({
@@ -879,8 +879,8 @@ describe('Scanner lambda unit tests', () => {
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
                 return (parsedBody._tx_hashes ?? []).flatMap((txHash: string) => {
-                    if (txHash === 'tx_newer') return [{ tx_hash: 'tx_newer', block_hash: 'block_newer', inputs: [{ tx_hash: 'input_newer', tx_index: 0 }] }];
-                    if (txHash === 'tx_older') return [{ tx_hash: 'tx_older', block_hash: 'block_older', inputs: [{ tx_hash: 'input_older', tx_index: 1 }] }];
+                    if (txHash === 'tx_newer') return [{ tx_hash: 'tx_newer', block_hash: 'block_newer', outputs: [], inputs: [{ tx_hash: 'input_newer', tx_index: 0 }] }];
+                    if (txHash === 'tx_older') return [{ tx_hash: 'tx_older', block_hash: 'block_older', outputs: [], inputs: [{ tx_hash: 'input_older', tx_index: 1 }] }];
                     return [];
                 }) as never;
             }
@@ -939,7 +939,7 @@ describe('Scanner lambda unit tests', () => {
         });
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
             if (path === 'block_txs') return [{ tx_hash: 'tx_1' }] as never;
-            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [] }] as never;
+            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
@@ -967,7 +967,7 @@ describe('Scanner lambda unit tests', () => {
         mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: false } as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
             if (path === 'block_txs') return [{ tx_hash: 'tx_1' }] as never;
-            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [] }] as never;
+            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_chunk_tail', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
@@ -1138,7 +1138,7 @@ describe('Scanner lambda unit tests', () => {
                     throw error;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1183,7 +1183,7 @@ describe('Scanner lambda unit tests', () => {
                     } as never;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1213,7 +1213,7 @@ describe('Scanner lambda unit tests', () => {
                     throw error;
                 }
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1245,7 +1245,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1288,7 +1288,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1443,7 +1443,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1483,7 +1483,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 const parsedBody = JSON.parse(body ?? '{}');
-                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'none', inputs: [] })) as never;
+                return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({ tx_hash: txHash, block_hash: 'none', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1692,7 +1692,7 @@ describe('Scanner lambda unit tests', () => {
                 if (txHashes.length === 4) {
                     throw new Error('Payload too large, body length was 5305. Please ensure your request body size is below 5120 bytes');
                 }
-                return txHashes.map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [] })) as never;
+                return txHashes.map((txHash: string) => ({ tx_hash: txHash, block_hash: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] })) as never;
             }
             return [] as never;
         });
@@ -1720,7 +1720,7 @@ describe('Scanner lambda unit tests', () => {
         mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_newer', slot: 101, confirmations: 5 }] as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string, _method?: string, body?: string) => {
             if (path === 'block_txs' && body?.includes('block_newer')) return [{ tx_hash: 'tx_newer' }] as never;
-            if (path === 'tx_info' && body?.includes('tx_newer')) return [{ marker: 'block_newer', inputs: [] }] as never;
+            if (path === 'tx_info' && body?.includes('tx_newer')) return [{ marker: 'block_newer', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] }] as never;
             return [] as never;
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockImplementation((txs: any[]) => {
@@ -2043,6 +2043,47 @@ describe('Scanner lambda unit tests', () => {
         expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
     });
 
+    // A block's transactions must be applied from whole rows, listed under that block.
+    const blockWith = (koiosRow: Record<string, unknown>) => {
+        const parts = setup();
+        parts.handlesRepo.getMetrics.mockReturnValue({ currentBlockHash: 'start_hash', lockLambdas: LockedLambdaReason.UNLOCKED });
+        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_a', slot: 100, confirmations: 5, tx_count: 1 }] as never);
+        mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
+            if (path === 'block_txs') return [{ block_hash: 'block_a', tx_hash: 'tx_1' }] as never;
+            if (path === 'tx_info') return [{ tx_hash: 'tx_1', block_hash: 'block_a', inputs: [{ tx_hash: 'spent', tx_index: 1 }], outputs: [], total_output: '0', assets_minted: [], ...koiosRow }] as never;
+            return [] as never;
+        });
+        return parts;
+    };
+    const secondSource = (row: Record<string, unknown>) => mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_1', block_hash: 'block_a', block_height: 1, absolute_slot: 100, outputs: [], assets_minted: [], metadata: {}, reference_inputs: [], ...row } as never);
+
+    it('does not advance when a discovered transaction is returned under the wrong block', async () => {
+        const { handlesRepo, store, scannerModule } = blockWith({ block_hash: 'other_block' });
+        await scannerModule.Internal.scan();
+        expect(store.recordScannedBlock).not.toHaveBeenCalledWith(100, 'block_a');
+        expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+    });
+
+    it.each([['no inputs', { inputs: [] }], ['outputs short of the stated total', { total_output: '5' }]])('reads a Koios row with %s again from the second source and applies that', async (_label, partial) => {
+        const { handlesRepo, store, scannerModule } = blockWith(partial);
+        // The second source's row differs, so the assertion shows which one was applied.
+        secondSource({ inputs: [{ tx_hash: 'whole', tx_index: 2 }] });
+        await scannerModule.Internal.scan();
+        expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['whole#2']);
+        expect(store.recordScannedBlock).toHaveBeenCalledWith(100, 'block_a');
+    });
+
+    it('holds at the block, and says so, when neither source has the inputs', async () => {
+        const { handlesRepo, store, scannerModule } = blockWith({ inputs: [] });
+        secondSource({ inputs: [] });
+        const written = [jest.spyOn(console, 'log'), jest.spyOn(console, 'warn')];
+        await scannerModule.Internal.scan();
+        expect(store.recordScannedBlock).not.toHaveBeenCalledWith(100, 'block_a');
+        expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
+        expect(written.flatMap((spy) => spy.mock.calls).join()).toContain('scannerLambda.txInfoIncomplete');
+        written.forEach((spy) => spy.mockRestore());
+    });
+
     it('scan recovers from Blockfrost without crashing when tx_info returns null for a requested hash', async () => {
         // Null tx_info response yields zero rows — the coverage check fires
         // and pauses the scan rather than crashing or silently advancing
@@ -2056,7 +2097,7 @@ describe('Scanner lambda unit tests', () => {
             if (path === 'tx_info' && body?.includes('tx_newer')) return null as never;
             return [] as never;
         });
-        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_newer', block_hash: 'block_newer', block_height: 1, absolute_slot: 101, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_newer', block_hash: 'block_newer', block_height: 1, absolute_slot: 101, inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([
             { ...buildUtxo({ id: 'scan_newer#0', slot: 101, blockHash: 'block_newer', assetName: 'asset-a' }), handles: undefined }
         ] as never);
@@ -2064,7 +2105,8 @@ describe('Scanner lambda unit tests', () => {
         await expect(scannerModule.Internal.scan()).resolves.toBeUndefined();
 
         expect(mockedHelpers.fetchBlockfrostTxInfo).toHaveBeenCalledWith('tx_newer', expect.anything());
-        expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
+        // The Blockfrost row is what gets applied.
+        expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['seed#0']);
     });
 
     it('scan defaults handleNames to empty when UTxO collection flatMap returns undefined', async () => {
@@ -2189,7 +2231,7 @@ describe('Scanner lambda unit tests', () => {
                 return (parsedBody._tx_hashes ?? []).map((txHash: string) => ({
                     tx_hash: txHash,
                     block_hash: 'block_a',
-                    inputs: []
+                    inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: []
                 })) as never;
             }
             return [] as never;
@@ -2226,7 +2268,7 @@ describe('Scanner lambda unit tests', () => {
             }
             return [] as never;
         });
-        const fallbackTxInfo = { tx_hash: 'tx_a', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] };
+        const fallbackTxInfo = { tx_hash: 'tx_a', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] };
         mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue(fallbackTxInfo as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
 
@@ -2271,7 +2313,7 @@ describe('Scanner lambda unit tests', () => {
                         block_hash: 'block_a',
                         block_height: 1,
                         absolute_slot: 100,
-                        inputs: [],
+                        inputs: [{ tx_hash: 'seed', tx_index: 0 }],
                         outputs: [],
                         assets_minted: [],
                         metadata: {},
@@ -2281,7 +2323,7 @@ describe('Scanner lambda unit tests', () => {
             return [] as never;
         });
 
-        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_dropped', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
+        mockedHelpers.fetchBlockfrostTxInfo.mockResolvedValue({ tx_hash: 'tx_dropped', block_hash: 'block_a', block_height: 1, absolute_slot: 100, inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] } as never);
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
 
         const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -2310,7 +2352,7 @@ describe('Scanner lambda unit tests', () => {
             mockedHelpers.fetchPaginatedResults.mockImplementation(async (endpoint: string) =>
                 (endpoint.includes('blocks/start_hash/next') ? [{ hash: 'block_k', slot: 100, confirmations: 5, tx_count: 2 }] : []) as never);
             mockedHelpers.fetchKoios.mockImplementation(async (path: string, _m?: string, body?: string) => {
-                if (path === 'tx_info') return (JSON.parse(body ?? '{}')._tx_hashes ?? []).map((tx_hash: string) => ({ tx_hash, block_hash: 'block_k', block_height: 1, absolute_slot: 100, inputs: [], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] })) as never;
+                if (path === 'tx_info') return (JSON.parse(body ?? '{}')._tx_hashes ?? []).map((tx_hash: string) => ({ tx_hash, block_hash: 'block_k', block_height: 1, absolute_slot: 100, inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [], metadata: {}, reference_inputs: [] })) as never;
                 return [] as never;
             });
             mockedHelpers.fetchBlockfrostTxHashes.mockResolvedValue(blockfrostRows as never);
@@ -2390,7 +2432,7 @@ describe('Scanner lambda unit tests', () => {
             }
             if (path === 'tx_info') {
                 await onTxInfo?.(body ?? '');
-                return JSON.parse(body ?? '{}')._tx_hashes.map((h: string) => ({ tx_hash: h, block_hash: h.split('_tx')[0], inputs: [], outputs: [], assets_minted: [] })) as never;
+                return JSON.parse(body ?? '{}')._tx_hashes.map((h: string) => ({ tx_hash: h, block_hash: h.split('_tx')[0], inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [], assets_minted: [] })) as never;
             }
             return [] as never;
         });

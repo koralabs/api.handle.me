@@ -112,6 +112,13 @@ describe('Demeter UTxORPC conversion', () => {
         expect(convertDemeterTx(tx('1', { successful: false }), block(100, 50, '2'))).toBeNull();
     });
 
+    it('fails closed for a successful transaction without inputs', () => {
+        // Invariant: every successful transaction spends something; without its inputs, spent outputs would stay stored.
+        // Failure caught: dropping the check yields a row that the scanner applies as spending nothing.
+        expect(() => convertDemeterTx(tx('1', { inputs: [] }), block(100, 50, '2'))).toThrow('is missing its inputs');
+        expect(() => convertDemeterTx(tx('1', { inputs: undefined }), block(100, 50, '2'))).toThrow('is missing its inputs');
+    });
+
     it('fails closed for unsupported reference-script versions', () => {
         // Invariant: script hashes are never derived with an invented Plutus language tag.
         // Failure caught: a permissive fallback would silently index this V4 script as V2/V3.
