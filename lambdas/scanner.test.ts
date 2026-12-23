@@ -2056,9 +2056,10 @@ describe('Scanner lambda unit tests', () => {
 
     it.each([['no inputs', { inputs: [] }], ['outputs short of the stated total', { total_output: '5' }]])('reads a Koios row with %s again from the second source and applies that', async (_label, partial) => {
         const { handlesRepo, store, scannerModule } = blockWith(partial);
-        secondSource({ inputs: [{ tx_hash: 'spent', tx_index: 1 }] });
+        // The second source's row differs, so the assertion shows which one was applied.
+        secondSource({ inputs: [{ tx_hash: 'whole', tx_index: 2 }] });
         await scannerModule.Internal.scan();
-        expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['spent#1']);
+        expect(handlesRepo.removeUTxOs).toHaveBeenCalledWith(['whole#2']);
         expect(store.recordScannedBlock).toHaveBeenCalledWith(100, 'block_a');
     });
 
