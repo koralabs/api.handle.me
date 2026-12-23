@@ -1,6 +1,6 @@
 {
-  "commit": "dffb551012af71123b3cf51f05141a81c41f4542",
+  "commit": "d39f654daf54131b869c930b222bfd9781b76134",
   "result": "pass",
-  "command": "env CI=true npm test",
-  "at": "2026-12-23T00:44:41Z"
+  "command": "scripts/local-tests.sh",
+  "at": "2026-12-23T01:15:12Z"
 }
