@@ -12,6 +12,7 @@ import { getHandlesStore } from '../stores/redis';
 import { getApiMptRebuildPendingKey, getApiScannerHeldBlockKey, getApiScannerLeaseKey, getApiScannerRecoveryKey } from '../stores/redis/keys';
 import { DemeterBlockRef, DemeterDeadlineError, DemeterRollbackError, DemeterTxUnavailableError, isDemeterScannerEnabled, scanDemeterBlocks } from '../services/demeter/utxorpc.service';
 import { blockfrostApiCall, buildUTxOsFromKoiosTxs, defaultKoiosSettings, fetchBlockfrostDatumCbor, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo, fetchKoios, fetchPaginatedResults } from '../utils/helpers';
+import { isCompleteTxInfo } from '../utils/txInfo';
 import { isRequestDeadlineError, RequestDeadlineError } from '../utils/requestDeadline';
 import { buildAndStoreMptRootHash, getChainMintingDataRootHash } from '../utils/snapshotVerification';
 
@@ -608,6 +609,19 @@ const getBatchedTxInfoWithFallback = async (txHashes: string[]): Promise<KoiosTx
         }
         return results;
     }
+};
+
+// Rows missing inputs or outputs are dropped (and reported), so coverage checks treat the tx as not yet read.
+const completeTxInfo = (rows: KoiosTxInfo[]): KoiosTxInfo[] => {
+    const incomplete = rows.filter((tx) => !isCompleteTxInfo(tx)).map((tx) => tx.tx_hash);
+    if (incomplete.length) {
+        Logger.log({
+            message: `Provider returned transaction(s) without their inputs or outputs; not applying them: ${incomplete.slice(0, 5).join(', ')}`,
+            category: LogCategory.WARN,
+            event: 'scannerLambda.txInfoIncomplete'
+        });
+    }
+    return rows.filter(isCompleteTxInfo);
 };
 
 const getBatchedDatumInfoWithFallback = async (txInfo: KoiosTxInfo[]): Promise<Map<string, string>> => {
@@ -1468,13 +1482,14 @@ const scan = async () => {
             const txHashes = [...new Set(blockTxRows.map((r) => r.tx_hash))];
             scanBreadcrumb('getBatchedTxHashes_done', `txCount=${txHashes.length} source=block_txs`);
             scanBreadcrumb('getBatchedTxInfo_start');
-            const txList = await getBatchedTxInfoWithFallback(txHashes);
+            // A row without its inputs or outputs would be applied as if the tx did nothing; read it again elsewhere.
+            const txList = completeTxInfo(await getBatchedTxInfoWithFallback(txHashes));
             // Koios tx_info can return a shortened array; fetch the missing txs from Blockfrost.
             const receivedTx = new Set(txList.map((t) => t.tx_hash));
             for (const txHash of txHashes) {
                 if (receivedTx.has(txHash)) continue;
                 checkDeadline('tx_info_short_fallback');
-                txList.push(await fetchBlockfrostTxInfo(txHash, koiosAdmission()));
+                txList.push(...completeTxInfo([await fetchBlockfrostTxInfo(txHash, koiosAdmission())]));
             }
             scanBreadcrumb('getBatchedTxInfo_done', `txInfoCount=${txList.length}`);
             scanBreadcrumb('getBatchedDatumInfo_start');
@@ -1516,10 +1531,10 @@ const scan = async () => {
                     }
                 }
 
-                // The block_txs path has no per-block expected mapping here: if anything in the chunk
-                // is short, halt at the chunk's first block so we don't advance past a block that
-                // *might* have contained the missing tx.
-                if (chunkHasShortResponse) {
+                // Every tx listed for this block must have come back for this block: a full count is not enough if one
+                // was returned under another block, and advancing would lose it. If anything in the chunk is short,
+                // halt at the chunk's first block so we don't advance past a block that might have held it.
+                if (chunkHasShortResponse || blockTxRows.some((row) => row.block_hash === b.hash && !receivedTxHashes.includes(row.tx_hash))) {
                     reportCoveragePause(
                         'scannerLambda.koiosTxInfo.coverageIncompletePause',
                         b.hash,
