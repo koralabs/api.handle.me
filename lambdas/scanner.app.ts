@@ -613,7 +613,7 @@ const getBatchedTxInfoWithFallback = async (txHashes: string[]): Promise<KoiosTx
 
 // Rows missing inputs or outputs are dropped (and reported), so coverage checks treat the tx as not yet read.
 const completeTxInfo = (rows: KoiosTxInfo[]): KoiosTxInfo[] => {
-    const incomplete = rows.filter((tx) => !isCompleteTxInfo(tx)).map((tx) => tx.tx_hash);
+    const incomplete = rows.filter((tx) => !isCompleteTxInfo(tx)).map((tx) => tx?.tx_hash);
     if (incomplete.length) {
         Logger.log({
             message: `Provider returned transaction(s) without their inputs or outputs; not applying them: ${incomplete.slice(0, 5).join(', ')}`,
