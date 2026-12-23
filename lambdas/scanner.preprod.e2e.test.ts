@@ -230,7 +230,7 @@ describe('Preprod scanner on Demeter REST', () => {
             if (path === `/blocks/${chain[1].hash}/txs`) return json(['tx1']);
             if (path.endsWith('/txs')) return json([]);
             if (path === '/txs/tx1') return json({ block: chain[1].hash, block_height: chain[1].height, slot: chain[1].slot, asset_mint_or_burn_count: 1 });
-            if (path === '/txs/tx1/utxos') return json({ inputs: [], outputs: [{ output_index: 0, address, amount, data_hash: 'datum1', inline_datum: null, reference_script_hash: 'script1' }] });
+            if (path === '/txs/tx1/utxos') return json({ inputs: [{ tx_hash: 'seed', output_index: 0, amount: [{ unit: 'lovelace', quantity: '2000000' }] }], outputs: [{ output_index: 0, address, amount, data_hash: 'datum1', inline_datum: null, reference_script_hash: 'script1' }] });
             if (path === '/txs/tx1/metadata') return json([{ label: '721', json_metadata: metadata['721'] }]);
             if (path === '/scripts/script1/cbor') return json({ cbor: '4e4d01000033222220051200120011' });
             if (path === '/scripts/script1') return json({ type: 'plutusV3' });
