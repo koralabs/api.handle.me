@@ -108,6 +108,8 @@ export const convertDemeterTx = (tx: any, block: any): KoiosTxInfo | null => {
     }
     const txHash = toHex(tx.hash);
     if (!txHash) throw new Error('Demeter transaction is missing its hash');
+    // Every successful transaction spends something; applying it without inputs would leave spent outputs in place.
+    if (!tx.inputs?.length) throw new Error(`Demeter transaction ${txHash} is missing its inputs`);
 
     return {
         block_hash: toHex(header.hash),
