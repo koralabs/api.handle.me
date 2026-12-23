@@ -12,6 +12,7 @@ import { canonicalJsonStringify } from '../../utils/helpers';
 import { CustodyUTxO, datumAssets, isDatumSource } from '../../utils/datumCustody';
 import { getSnapshotScannerOwner } from '../../utils/snapshotOwnership';
 import { validateSnapshot } from '../../utils/verifiedSnapshot';
+import { foldedRegistryLabels } from '../../utils/assetLabelRegistry';
 import { getApiBlockUndoKey, getApiCacheTag, getApiIndexKey, getApiIndexRootKey, getApiIndexScanPattern, getApiMetricsKey, getApiMptRootHashKey, getApiNamespaceScanPattern, getApiRegistryLabelsKey, getApiScannedBlocksKey } from './keys';
 
 // const glideClient = await GlideClient.createClient({
@@ -671,6 +672,11 @@ export class RedisHandlesStore implements IApiStore {
             for (const [name, value] of Object.entries(raw)) {
                 out[name] = `${value ?? ''}`;
             }
+        }
+        for (const [name, set] of Object.entries(out)) {
+            const folded = foldedRegistryLabels(NETWORK, name, set);
+            if (folded) out[name] = folded;
+            else delete out[name];
         }
         return out;
     }

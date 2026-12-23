@@ -44,15 +44,27 @@ export const isRegistryLabel = (assetLabel: string | null | undefined): boolean 
  * Excluding exactly these (handle, label) pairs reproduces the chain root byte for byte (verified
  * offline against the post-004 chain root f0043423…). The root-cause alternative is an operator
  * on-chain registry sync; remove an entry when the chain value includes its label. Mainnet: none.
+ *
+ * Preprod (2026-12-12 00:36 UTC): a 001 for e2e7ybbuaq0um4u (an e2e handle) was indexed with no minting-data spend, so
+ * the chain registry holds only its 004. Excluding that pair reproduces the chain root ca117e59... from the whole set.
+ * Remove it once the chain value includes 00001070, or once that 001 is burnt (it then has nothing to exclude).
  */
 export const UNFOLDED_REGISTRY_LABELS: Record<string, Record<string, readonly string[]>> = {
     mainnet: {},
-    preview: { e2eg5cwy603gxhb: [LBL_003], e2ersofzduj7n1o: [LBL_003] }
+    preview: { e2eg5cwy603gxhb: [LBL_003], e2ersofzduj7n1o: [LBL_003] },
+    preprod: { e2e7ybbuaq0um4u: [LBL_001] }
 };
 
 /** Does the on-chain registry value for this handle include `label`? False only for the table above. */
 export const isFoldedRegistryLabel = (network: string, handleName: string, label: string): boolean =>
     !UNFOLDED_REGISTRY_LABELS[network.toLowerCase()]?.[handleName]?.includes(label.toLowerCase());
+
+/**
+ * A stored label set as the chain holds it. Applied where the set is read, too: a set indexed before its entry above was
+ * added keeps the label until the token next moves.
+ */
+export const foldedRegistryLabels = (network: string, handleName: string, set: string): string =>
+    (set.match(/.{8}/g) ?? []).filter((label) => isFoldedRegistryLabel(network, handleName, label)).join('');
 
 // ───────────────────────── label set (port of labelSet.ts) ─────────────────────────
 
