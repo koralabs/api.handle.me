@@ -11,7 +11,7 @@ const TIP = { slot: 160n, hash: hashOf('4') };
 
 // Block 50 is ordinary. Block 51 holds two transactions whose native reference scripts only Koios has as bytes.
 const streamedTx = (byte: string, native: boolean) => ({
-    successful: true, hash: hex(hashOf(byte)), inputs: [], mint: [],
+    successful: true, hash: hex(hashOf(byte)), inputs: [{ txHash: hex(hashOf('9')), outputIndex: 0 }], mint: [],
     outputs: [{ address: hex(`60${'11'.repeat(28)}`), coin: coin(2_000_000n), assets: [{ policyId: hex(POLICY), assets: [{ name: hex(OWNER), quantity: { case: 'mintCoin', value: coin(1n) } }] }], ...(native ? { script: { script: { case: 'native', value: {} } } } : {}) }]
 });
 const applied = (byte: string, native: boolean, blockByte: string, height: number, slot: number) => ({
@@ -34,7 +34,7 @@ jest.mock('../repositories/handlesRepository');
 
 const script = { type: 'timelock', bytes: `8200581c${'11'.repeat(28)}` };
 const koiosRecord = (byte: string) => ({
-    tx_hash: hashOf(byte), block_hash: hashOf('b'), block_height: 51, absolute_slot: 140, inputs: [], reference_inputs: [], assets_minted: [], metadata: {},
+    tx_hash: hashOf(byte), block_hash: hashOf('b'), block_height: 51, absolute_slot: 140, inputs: [{ tx_hash: 'seed', tx_index: 0 }], reference_inputs: [], assets_minted: [], metadata: {},
     outputs: [{ tx_hash: hashOf(byte), tx_index: 0, value: '2000000', datum_hash: null, stake_addr: null, payment_addr: { bech32: 'addr_test1holder', cred: '' }, asset_list: [{ policy_id: POLICY, asset_name: OWNER, quantity: '1' }], inline_datum: null, reference_script: script }]
 });
 
@@ -79,7 +79,7 @@ const setup = () => {
     };
     const repo = {
         getMetrics: () => ({ ...metrics }), setMetrics: (next: object) => Object.assign(metrics, next),
-        addMintDataFromUTxOs: () => new Map(), addUTxOsWithMintDataAndUpdateIndexes: (utxos: any[]) => stored.push(...utxos), removeUTxOs: jest.fn(), getHandle: jest.fn(), removeHandle: jest.fn(), recordBlockUndo: jest.fn()
+        addMintDataFromUTxOs: () => new Map(), addUTxOsWithMintDataAndUpdateIndexes: (utxos: any[]) => stored.push(...utxos), removeUTxOs: jest.fn(), getHandle: jest.fn(), removeHandle: jest.fn(), recordBlockUndo: jest.fn(), getUTxO: () => null
     };
     let scanner: any;
     const logs: { event?: string; message: string; category?: string }[] = [];
