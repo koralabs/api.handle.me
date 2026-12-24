@@ -85,6 +85,9 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
                 await blockfrost.wait(Math.min(2000, 200 * 2 ** attempt), admission);
             }
 
+            if (response?.status === 404 && page > 1 && NETWORK.toLowerCase() === 'preview' && /^blocks\/[^/]+\/txs$/.test(endpointSegment)) {
+                throw new Error(`Incomplete Preview block transaction list for ${endpointSegment} (page ${page}, HTTP 404)`);
+            }
             if (!response || response.status === 404) {
                 return [];
             }

@@ -75,6 +75,51 @@ it('extends the hold when an in-flight response body arrives later', async () =>
     expect(starts).toEqual([epoch, epoch + 10_000]);
 });
 
+// Invariant: Preview publishes only a complete paginated transaction list; a first-page 404 still returns no rows.
+// Failure caught: a late 404 discards a full page and reports an empty block, or page two starts before Retry-After.
+// Negative controls: removing the Preview guard resolves the later-404 case to []; applying it to page one breaks the first-404 case.
+it.each(['complete', 'late 404', 'first 404'] as const)('handles Preview block pagination: %s', async outcome => {
+    const block = 'ab'.repeat(32);
+    const firstPage = Array.from({ length: 100 }, (_, i) => (i + 1).toString(16).padStart(64, '0'));
+    const lastHash = 'cd'.repeat(32);
+    const url = `https://cardano-preview.blockfrost-m1.dmtr.host/blocks/${block}/txs?order=asc&count=100&page=`;
+    const calls: { url: string; at: number }[] = [];
+    global.fetch = jest.fn(async input => {
+        calls.push({ url: String(input), at: Date.now() });
+        if (outcome === 'first 404') return reply({ error: 'not found' }, 404);
+        if (calls.length === 1) return reply(firstPage, 200, { 'Retry-After': '4' });
+        return outcome === 'late 404' ? reply({ error: 'not found' }, 404) : reply([lastHash]);
+    });
+    const waiting = Promise.withResolvers<void>();
+    const pacing = Promise.withResolvers<void>();
+    const pending = helpers.fetchBlockfrostTxHashes([block], {
+        beforeStart(earliest) {
+            if (earliest === epoch + 4000) waiting.resolve();
+            if (earliest === epoch + 4100) pacing.resolve();
+        }
+    });
+    const firstCall = { url: `${url}1`, at: epoch };
+    if (outcome === 'first 404') {
+        await expect(pending).resolves.toEqual([]);
+        expect(calls).toEqual([firstCall]);
+        return;
+    }
+
+    const settled = pending.then(rows => ({ rows }), (error: unknown) => ({ error }));
+    await waiting.promise;
+    await jest.advanceTimersByTimeAsync(3999);
+    expect(calls).toEqual([firstCall]);
+    await jest.advanceTimersByTimeAsync(1);
+    if (outcome === 'complete') {
+        await pacing.promise;
+        await jest.advanceTimersByTimeAsync(100);
+        expect(await settled).toEqual({ rows: [...firstPage, lastHash].map(tx_hash => ({ block_hash: block, tx_hash })) });
+    } else {
+        expect(await settled).toMatchObject({ error: { message: `Incomplete Preview block transaction list for blocks/${block}/txs (page 2, HTTP 404)` } });
+    }
+    expect(calls).toEqual([firstCall, { url: `${url}2`, at: epoch + 4000 }]);
+});
+
 // Invariant: the final response establishes a provider hold even when no local retry remains.
 // Failure: recording the hold only inside the retry branch loses terminal-error waits.
 it('retains a final pagination retry hold for the next unrelated caller', async () => {
