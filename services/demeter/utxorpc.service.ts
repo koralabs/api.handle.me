@@ -2,6 +2,7 @@ import { CardanoSyncClient, CardanoTxEvent, CardanoWatchClient } from '@utxorpc/
 import { bech32 } from 'bech32';
 import bs58 from 'bs58';
 import { KoiosTxInfo } from '../../interfaces/provider.interface';
+import { isCompleteTxInfo } from '../../utils/txInfo';
 
 export interface ChainPoint {
     slot: number;
@@ -129,6 +130,8 @@ export const convertDemeterTx = (tx: any, block: any): KoiosTxInfo | null => {
     }
     const txHash = toHex(tx.hash);
     if (!txHash) throw new Error('Demeter transaction is missing its hash');
+    // Every successful transaction spends something; applying it without inputs would leave spent outputs in place.
+    if (!tx.inputs?.length) throw new Error(`Demeter transaction ${txHash} is missing its inputs`);
 
     return {
         block_hash: toHex(header.hash),
@@ -191,7 +194,7 @@ const convertOrRead = async (event: Exclude<CardanoTxEvent, { action: 'idle' }>,
         if (!(error instanceof DemeterNativeScriptError) || !readTx) throw error;
         const txHash = toHex(event.Tx.hash);
         const tx = await readTx(txHash, ref);
-        if (tx?.tx_hash !== txHash || tx.block_hash !== ref.hash) throw new DemeterTxUnavailableError(txHash, ref);
+        if (tx?.tx_hash !== txHash || tx.block_hash !== ref.hash || !isCompleteTxInfo(tx)) throw new DemeterTxUnavailableError(txHash, ref);
         return tx;
     }
 };

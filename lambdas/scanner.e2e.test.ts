@@ -229,7 +229,7 @@ describe('Scanner lambda e2e', () => {
                         message: 'Timed out acquiring connection from connection pool.'
                     } as never;
                 }
-                return [{ tx_hash: 'scan_tx', block_hash: 'next_hash', inputs: [] }] as never;
+                return [{ tx_hash: 'scan_tx', block_hash: 'next_hash', inputs: [{ tx_hash: 'seed', tx_index: 0 }], outputs: [] }] as never;
             }
             return [] as never;
         });
@@ -337,7 +337,7 @@ describe('Scanner lambda e2e', () => {
                 if (url.pathname === '/api/v1/block_txs') result = [{ block_hash: 'provider_block', tx_hash: 'rollback_tx' }];
                 else if (url.pathname === '/api/v1/tx_info') result = [{
                     tx_hash: 'rollback_tx', block_hash: 'provider_block', block_height: 1000, absolute_slot: 100,
-                    inputs: [], reference_inputs: [], assets_minted: [asset], metadata: buildTrackedUtxo().metadata,
+                    inputs: [{ tx_hash: 'seed', tx_index: 0 }], reference_inputs: [], assets_minted: [asset], metadata: buildTrackedUtxo().metadata,
                     outputs: [{ tx_hash: 'rollback_tx', tx_index: 0, value: '1000000', payment_addr: { bech32: knownAddress, cred: '' },
                         asset_list: [asset], datum_hash: null, stake_addr: null, inline_datum: null, reference_script: null }]
                 }];
