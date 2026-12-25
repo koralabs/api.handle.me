@@ -69,6 +69,19 @@ describe('RedisHandlesStore critical path tests', () => {
         expect((labels as any).constructor).toBeUndefined();
     });
 
+    // Invariant: a label the chain registry never folded is left out wherever stored sets are read, without a re-index.
+    // Failure caught: an entry added after the token was indexed changing nothing until that token next moves.
+    it('getAllHandleRegistryLabels drops listed unfolded labels from stored sets', () => {
+        const store = new RedisHandlesStore();
+        jest.spyOn(store as any, 'redisClientCall').mockReturnValue([
+            { field: 'e2eg5cwy603gxhb', value: '00003090000041c0' },
+            { field: 'e2ersofzduj7n1o', value: '00003090' },
+            { field: 'elk', value: '00003090' }
+        ]);
+
+        expect({ ...store.getAllHandleRegistryLabels() }).toEqual({ e2eg5cwy603gxhb: '000041c0', elk: '00003090' });
+    });
+
     it('initializes a worker once and handles worker lifecycle hooks', () => {
         const store = new RedisHandlesStore();
         const currentNamespaceKeys = [getApiMetricsKey(), rootKey('handle:alpha')];

@@ -4,6 +4,7 @@ import {
     ensureLabel,
     ensureNoLabel,
     insertLabel,
+    foldedRegistryLabels,
     isFoldedRegistryLabel,
     isRegistryLabel,
     LBL_001,
@@ -15,6 +16,10 @@ import {
     removeLabel,
     valueBuffer
 } from './assetLabelRegistry';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { buildHandleSetMptRootHash } from './snapshotVerification';
 
 // These vectors are CONFIRMED byte-identical to the on-chain `registry_value.encode` /
 // `label_set` and are copied verbatim from decentralized-minting/tests/registryValue.test.ts
@@ -115,8 +120,22 @@ describe('assetLabelRegistry — labels minted outside the on-chain fold', () =>
         expect(isFoldedRegistryLabel('preview', 'someoneelse', LBL_003)).toBe(true);
     });
 
-    it('never excludes on mainnet or preprod', () => {
+    it('never excludes on mainnet, and on preprod only the one listed 001', () => {
         expect(isFoldedRegistryLabel('mainnet', 'e2eg5cwy603gxhb', LBL_003)).toBe(true);
+        expect(isFoldedRegistryLabel('mainnet', 'e2e7ybbuaq0um4u', LBL_001)).toBe(true);
         expect(isFoldedRegistryLabel('preprod', 'e2eg5cwy603gxhb', LBL_003)).toBe(true);
+        expect(isFoldedRegistryLabel('preprod', 'e2e7ybbuaq0um4u', LBL_001)).toBe(false);
+        expect(isFoldedRegistryLabel('preprod', 'e2e7ybbuaq0um4u', LBL_004)).toBe(true);
     });
+
+    // Invariant: the real preprod handle set, as stored, gives the root the chain holds.
+    // Failure caught: preprod 2026-12-12 to 23, one unfolded 001 kept every root different. Without the entry (or the
+    // exclusion on read) the second root below equals the first.
+    it('reproduces the preprod chain root from the recorded handle set', async () => {
+        const { names, labels } = JSON.parse(gunzipSync(readFileSync(join(__dirname, 'preprodRegistry.fixture.json.gz'))).toString()) as { names: string[]; labels: Record<string, string> };
+        const folded = Object.fromEntries(Object.entries(labels).map(([name, set]) => [name, foldedRegistryLabels('preprod', name, set)]));
+
+        await expect(buildHandleSetMptRootHash(names, [], labels)).resolves.toBe('1e41e506aeed87375eb99cb573038c4941287776fbaa01eba86cdbd6577e1480');
+        await expect(buildHandleSetMptRootHash(names, [], folded)).resolves.toBe('ca117e59d3c9ae42d0a9b613a3460ae37e5ef82bee52705c99f7f20730ed8177');
+    }, 30_000);
 });
