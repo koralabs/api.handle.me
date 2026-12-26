@@ -1,6 +1,6 @@
 {
-  "commit": "6ebd9c73f51b3a60b9b02bb0230df55fd2cc9049",
+  "commit": "d5f8bf23b18c2a6315c2ae9a96cba253ef921052",
   "result": "pass",
-  "command": "env CI=true NETWORK=preview npm test",
-  "at": "2026-12-24T14:58:34Z"
+  "command": "npm test",
+  "at": "2026-12-26T19:28:05Z"
 }

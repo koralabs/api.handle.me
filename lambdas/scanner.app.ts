@@ -1359,13 +1359,22 @@ const scan = async () => {
     try {
         if (isDemeterScannerEnabled()) {
             const tip = await getLatestChainTip();
+            if (NETWORK.toLowerCase() === 'preview' && !tip?.slot) {
+                Logger.log({ message: 'Unable to read the chain tip. Holding the scan at the stored cursor.', category: LogCategory.WARN, event: 'scannerLambda.chainTipUnavailable' });
+                return false;
+            }
             const gap = tip?.slot ? tip.slot - startingCurrentSlot : 0;
             if (gap <= DEMETER_MAX_RESUME_SLOTS) {
                 await scanWithDemeter(metrics, scanBreadcrumb);
                 return;
             }
             // An orphaned cursor needs the deep-gap rollback, not a forward block scan.
-            if ((await isCanonicalBlockHash(`${metrics.currentBlockHash ?? ''}`)) === false) {
+            const canonical = await isCanonicalBlockHash(`${metrics.currentBlockHash ?? ''}`);
+            if (NETWORK.toLowerCase() === 'preview' && canonical === undefined) {
+                Logger.log({ message: 'Unable to confirm the cursor block is canonical. Holding the scan at the stored cursor.', category: LogCategory.WARN, event: 'scannerLambda.cursorUnconfirmed' });
+                return false;
+            }
+            if (canonical === false) {
                 throw new DemeterRollbackError({ slot: startingCurrentSlot, hash: `${metrics.currentBlockHash ?? ''}`, height: 0 });
             }
             scanBreadcrumb('demeter_catchup_via_blocks', `gap=${gap} slots > ${DEMETER_MAX_RESUME_SLOTS}`);

@@ -2655,6 +2655,7 @@ describe('Scanner lambda unit tests', () => {
             pipelineResponses.push([burnedHandle]);
             mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([builtUtxo] as never);
             mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);
+            mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, status: 200, json: async () => ({ slot: 170, height: 100, hash: 'demeter_tip' }) } as never);
             mockedDemeter.scanDemeterBlocks.mockImplementationOnce(async (start, policies, _timeout, onBlock) => {
                 expect(start).toEqual({ slot: 130, hash: 'start_hash' });
                 expect(policies).toContain(trackedPolicy);
