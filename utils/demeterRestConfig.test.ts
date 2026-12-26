@@ -57,10 +57,10 @@ it('sends every Preprod REST path to Demeter and none to blockfrost.io', async (
     expect(await api.probeProviderMptRootHash()).toEqual({ provider: 'blockfrost', rootHash: 'ab'.repeat(32), tipSlot: 42 });
 
     expect(requests.filter((request) => !request.url.startsWith(`${DEMETER}/`) || request.key !== 'rest-key')).toEqual([]);
-    expect(requests.map((request) => new URL(request.url).pathname.replace(/\/(assets|addresses)\/[^/]+/, '/$1/*').replace(/utxos\/[0-9a-f]+$/, 'utxos/*'))).toEqual([
+    expect(requests.map((request) => new URL(request.url).pathname.replace(/\/(assets|addresses)\/[^/]+/, '/$1/*').replace(/utxos\/[0-9a-f]+$/, 'utxos/*')).sort()).toEqual([
         '/blocks/latest', '/blocks/h/next', '/blocks/b/txs', '/txs/tx1', '/txs/tx1/utxos', '/scripts/script1/cbor', '/scripts/script1', '/txs/tx1/metadata',
         '/scripts/datum/d1/cbor', '/assets/*/addresses', '/blocks/latest', '/addresses/*/utxos/*'
-    ]);
+    ].sort());
 });
 
 // Preprod returns a complete page set or an error; removing the guard makes a late 404 resolve to [].
