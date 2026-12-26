@@ -127,6 +127,26 @@ describe('Scanner lambda e2e', () => {
         jest.clearAllMocks();
     });
 
+    // Preview must retain its cursor when provider state is unknown; without the hold it opens the stream or fetches forward blocks.
+    it.each(['tip', 'canonical cursor'])('holds the Preview scanner when the %s cannot be confirmed', async (failure) => {
+        const previous = process.env.SCANNER_CHAIN_SOURCE;
+        process.env.SCANNER_CHAIN_SOURCE = 'demeter';
+        mockedHelpers.blockfrostApiCall.mockImplementation(async (path: string) => {
+            if (path === 'blocks/latest') return { ok: failure !== 'tip', status: failure === 'tip' ? 503 : 200, json: async () => ({ slot: 10_000, height: 5000, hash: 'tip' }) } as never;
+            return { ok: false, status: 503 } as never;
+        });
+        mockedHelpers.fetchKoios.mockResolvedValue([] as never);
+        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'unverified_next', slot: 141, confirmations: 1, tx_count: 0 }] as never);
+        try {
+            const { Internal } = require('./scanner.app');
+            await expect(Internal.scan()).resolves.toBe(false);
+            expect(repo.getMetrics()).toEqual(expect.objectContaining({ currentSlot: 140, currentBlockHash: 'provider_block', lockLambdas: LockedLambdaReason.UNLOCKED }));
+            expect([...store.getScannedBlockHashesInRange(141, 141)]).toEqual([]);
+        } finally {
+            if (previous === undefined) delete process.env.SCANNER_CHAIN_SOURCE; else process.env.SCANNER_CHAIN_SOURCE = previous;
+        }
+    });
+
     it('exits before the Fn cap without advancing an unprocessed block, then resumes it', async () => {
         // Invariant: a scheduled scan leaves a resumable cursor and releases its lock before Fn's 300s cap.
         // Failure caught: the 720s software deadline cannot fire before Fn kills the call.
