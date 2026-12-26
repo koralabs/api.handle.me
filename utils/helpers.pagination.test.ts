@@ -118,6 +118,20 @@ describe('helpers pagination tests', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    // The scanner and parity monitor must receive all pages or an error, never an empty list after a late 404.
+    // Removing the later-page guard makes the 404 cases resolve to [] instead of rejecting.
+    it.each(['blocks/abc/txs', 'blocks/abc/next', 'blocks/123/next'])('rejects a later 404 for %s but accepts ordinary endings', async (path) => {
+        const first = Array.from({ length: 100 }, (_, i) => `item-${i}`);
+        for (const [status, expected] of [[404, 'error'], [200, 'complete']] as const) {
+            global.fetch = jest.fn().mockResolvedValueOnce(jsonResponse(first)).mockResolvedValueOnce(jsonResponse([], status)) as any;
+            const result = fetchPaginatedResults<string>(path);
+            if (expected === 'error') await expect(result).rejects.toThrow(`page 2, HTTP 404`);
+            else await expect(result).resolves.toEqual(first);
+        }
+        global.fetch = jest.fn().mockResolvedValue(jsonResponse([], 404)) as any;
+        await expect(fetchPaginatedResults(path)).resolves.toEqual([]);
+    });
+
     it('fetchPaginatedResults should retry then throw on persistent non-success status', async () => {
         const pageItems = new Array(100).fill(null).map((_, index) => `${index}`);
         const fetchMock = jest
