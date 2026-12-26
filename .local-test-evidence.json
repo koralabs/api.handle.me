@@ -1,6 +1,6 @@
 {
-  "commit": "d39f654daf54131b869c930b222bfd9781b76134",
+  "commit": "5c34274a06fdb484c90b3323f0d3bf4f4bee1fc0",
   "result": "pass",
-  "command": "scripts/local-tests.sh",
-  "at": "2026-12-23T01:15:12Z"
+  "command": "npm test",
+  "at": "2026-12-26T19:51:14Z"
 }

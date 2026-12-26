@@ -57,10 +57,22 @@ it('sends every Preprod REST path to Demeter and none to blockfrost.io', async (
     expect(await api.probeProviderMptRootHash()).toEqual({ provider: 'blockfrost', rootHash: 'ab'.repeat(32), tipSlot: 42 });
 
     expect(requests.filter((request) => !request.url.startsWith(`${DEMETER}/`) || request.key !== 'rest-key')).toEqual([]);
-    expect(requests.map((request) => new URL(request.url).pathname.replace(/\/(assets|addresses)\/[^/]+/, '/$1/*').replace(/utxos\/[0-9a-f]+$/, 'utxos/*'))).toEqual([
+    expect(requests.map((request) => new URL(request.url).pathname.replace(/\/(assets|addresses)\/[^/]+/, '/$1/*').replace(/utxos\/[0-9a-f]+$/, 'utxos/*')).sort()).toEqual([
         '/blocks/latest', '/blocks/h/next', '/blocks/b/txs', '/txs/tx1', '/txs/tx1/utxos', '/scripts/script1/cbor', '/scripts/script1', '/txs/tx1/metadata',
         '/scripts/datum/d1/cbor', '/assets/*/addresses', '/blocks/latest', '/addresses/*/utxos/*'
-    ]);
+    ].sort());
+});
+
+// Preprod returns a complete page set or an error; removing the guard makes a late 404 resolve to [].
+it.each(['blocks/abc/txs', 'blocks/abc/next', 'blocks/123/next'])('rejects Preprod late 404s for %s while retaining normal endings', async (path) => {
+    const api = load();
+    const first = Array.from({ length: 100 }, (_, i) => `item-${i}`);
+    global.fetch = jest.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json([], 404)) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).rejects.toThrow('page 2, HTTP 404');
+    global.fetch = jest.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json([])) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).resolves.toEqual(first);
+    global.fetch = jest.fn().mockResolvedValue(json([], 404)) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).resolves.toEqual([]);
 });
 
 // Invariant: Preview and Mainnet keep this branch's existing hosted routing and credential.
