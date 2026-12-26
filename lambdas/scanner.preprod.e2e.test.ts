@@ -162,6 +162,33 @@ describe('Preprod scanner on Demeter REST', () => {
         expect(cursor()).toEqual(at(chain[0]));
     });
 
+    // Preprod must not apply incomplete block pages, even when the transaction count is unavailable.
+    // Removing the late-404 guard resolves these calls instead of rejecting, allowing recovery on an empty list.
+    it.each(['catch-up blocks', 'rollback blocks', 'block transactions'])('preserves the Preprod cursor and UTxO after a late 404 in %s', async (scenario) => {
+        useChain(chainOf(250));
+        startAt(chain[0]);
+        repo.addUTxOsWithMintData([storedUtxo(chain[0])]);
+        const before = repo.getUTxO('stale_tx#0');
+        override = (path, host) => {
+            if (host !== DEMETER && path === '/block_txs') return json({}, 400);
+            if (host !== DEMETER) return undefined;
+            if (scenario === 'rollback blocks' && path.endsWith('/next')) {
+                return calls.at(-1)?.endsWith('?page=2') ? json({}, 404) : json(chain.slice(1, 101));
+            }
+            if (scenario === 'catch-up blocks' && path.endsWith('/next') && calls.at(-1)?.endsWith('?page=2')) return json({}, 404);
+            if (scenario === 'block transactions' && path.endsWith('/txs')) {
+                return calls.at(-1)?.endsWith('?page=2') ? json({}, 404) : json(Array.from({ length: 100 }, (_, i) => `tx-${i}`));
+            }
+            return undefined;
+        };
+        const { Internal } = require('./scanner.app');
+        const operation = scenario === 'rollback blocks' ? Internal.processRollback({ currentSlot: chain[0].slot }) : run();
+        await expect(operation).rejects.toThrow('page 2, HTTP 404');
+        expect(cursor()).toEqual(at(chain[0]));
+        expect(repo.getUTxO('stale_tx#0')).toEqual(before);
+        expect(calls.at(-1)).toContain('?page=2');
+    });
+
     // Invariant: a 404 on the cursor means rolled back: the orphaned UTxO is replaced and the cursor returns to a canonical block.
     // Failure caught: an orphaned cursor treated as canonical, on either the stream path or the deep-gap path.
     it.each([['near the tip, after WatchTx is cancelled', 100, 1], ['more than 3,600 slots behind', 400, 0]] as [string, number, number][])('rolls back an orphaned cursor %s', async (_label, length, streams) => {

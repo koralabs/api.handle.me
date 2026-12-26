@@ -63,6 +63,18 @@ it('sends every Preprod REST path to Demeter and none to blockfrost.io', async (
     ]);
 });
 
+// Preprod returns a complete page set or an error; removing the guard makes a late 404 resolve to [].
+it.each(['blocks/abc/txs', 'blocks/abc/next', 'blocks/123/next'])('rejects Preprod late 404s for %s while retaining normal endings', async (path) => {
+    const api = load();
+    const first = Array.from({ length: 100 }, (_, i) => `item-${i}`);
+    global.fetch = jest.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json([], 404)) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).rejects.toThrow('page 2, HTTP 404');
+    global.fetch = jest.fn().mockResolvedValueOnce(json(first)).mockResolvedValueOnce(json([])) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).resolves.toEqual(first);
+    global.fetch = jest.fn().mockResolvedValue(json([], 404)) as typeof fetch;
+    await expect(api.fetchPaginatedResults(path)).resolves.toEqual([]);
+});
+
 // Invariant: Preview and Mainnet keep this branch's existing hosted routing and credential.
 // Failure caught: the Preprod change leaking to another network.
 it.each(['preview', 'mainnet'])('leaves %s routing unchanged', async (network) => {
