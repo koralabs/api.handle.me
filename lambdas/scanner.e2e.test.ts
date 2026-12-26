@@ -147,6 +147,48 @@ describe('Scanner lambda e2e', () => {
         }
     });
 
+    // A late 404 must not turn an incomplete provider page into an empty scan or rollback.
+    // Without the pagination guard, these calls resolve rather than rejecting and may advance or recover from incomplete data.
+    it.each(['catch-up blocks', 'rollback blocks', 'block transactions'])('preserves the cursor and indexed UTxO on a late 404 for %s', async (scenario) => {
+        const previousSource = process.env.SCANNER_CHAIN_SOURCE;
+        process.env.SCANNER_CHAIN_SOURCE = 'legacy';
+        const methods = ['fetchPaginatedResults', 'fetchBlockfrostTxHashes'] as const;
+        const previous = methods.map((name) => helpers[name]);
+        methods.forEach((name) => Object.defineProperty(helpers, name, { configurable: true, writable: true, value: actualHelpers[name] }));
+        mockedHelpers.blockfrostApiCall.mockResolvedValue({ ok: true, status: 200, json: async () => ({ height: 5000, slot: 10_000, hash: 'tip' }) } as never);
+        mockedHelpers.fetchKoios.mockRejectedValue(Object.assign(new Error('fixture Koios failure'), { status: 400 }));
+        const before = repo.getUTxO('rollback_tx#0');
+        const requests: string[] = [];
+        const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+            const url = new URL(String(input));
+            const page = Number(url.searchParams.get('page'));
+            requests.push(`${url.pathname}?page=${page}`);
+            if (scenario === 'block transactions' && url.pathname.endsWith('/next')) {
+                return Response.json([{ hash: 'next_block', slot: 141, confirmations: 1 }]);
+            }
+            if (page === 1) {
+                const rows = scenario === 'block transactions'
+                    ? Array.from({ length: 100 }, (_, i) => `tx-${i}`)
+                    : Array.from({ length: 100 }, (_, i) => ({ hash: `block-${i}`, slot: 141 + i, confirmations: 100 - i }));
+                return Response.json(rows);
+            }
+            return Response.json({}, { status: 404 });
+        });
+        try {
+            const { Internal } = require('./scanner.app');
+            const operation = scenario === 'rollback blocks' ? Internal.processRollback({ currentSlot: 140 }) : Internal.scan();
+            await expect(operation).rejects.toThrow('page 2, HTTP 404');
+            expect(requests.at(-1)).toContain('?page=2');
+            expect(repo.getMetrics()).toEqual(expect.objectContaining({ currentSlot: 140, currentBlockHash: 'provider_block' }));
+            expect(repo.getUTxO('rollback_tx#0')).toEqual(before);
+            expect([...store.getScannedBlockHashesInRange(141, 300)]).toEqual([]);
+        } finally {
+            fetchSpy.mockRestore();
+            methods.forEach((name, index) => Object.defineProperty(helpers, name, { configurable: true, writable: true, value: previous[index] }));
+            if (previousSource === undefined) delete process.env.SCANNER_CHAIN_SOURCE; else process.env.SCANNER_CHAIN_SOURCE = previousSource;
+        }
+    });
+
     it('exits before the Fn cap without advancing an unprocessed block, then resumes it', async () => {
         // Invariant: a scheduled scan leaves a resumable cursor and releases its lock before Fn's 300s cap.
         // Failure caught: the 720s software deadline cannot fire before Fn kills the call.
