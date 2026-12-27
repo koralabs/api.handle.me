@@ -300,7 +300,7 @@ See `site.env` for the operator-facing glossary. Commonly used ones include:
 - `docs/swagger.yml` must document all active and deprecated externally callable routes.
 - Obsolete undocumented paths should be removed or explicitly marked `deprecated`.
 
-On Preview and Preprod, the interactive Swagger UI uses an origin-relative server (`/`), so Try it out uses the API hosting that page, including a local testnet instance. Mainnet and the downloadable OpenAPI documents retain the canonical server from `docs/swagger.yml`.
+On Preview and Preprod, the interactive Swagger UI labels its server with the network name and **same origin**. Try it out uses the API hosting that page, including a local testnet instance. Mainnet and the downloadable OpenAPI documents retain the canonical server from `docs/swagger.yml`.
 
 ## Note: Swagger File Location
 `app.ts` serves Swagger UI from a `./swagger.yml` file path at runtime. This repo maintains the OpenAPI spec at `docs/swagger.yml`; deployments should ensure the runtime file is present/packaged appropriately.

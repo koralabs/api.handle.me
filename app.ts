@@ -184,7 +184,8 @@ class App {
             const network = process.env.NETWORK?.toLowerCase();
             if (network === 'preview' || network === 'preprod') {
                 // Swagger Try it out must target the serving testnet, not the exported Mainnet default.
-                swaggerDoc.servers = [{ url: '/' }];
+                const description = network === 'preview' ? 'Preview (same origin)' : 'Preprod (same origin)';
+                swaggerDoc.servers = [{ url: '/', description }];
             }
             this.app.get(swaggerSpecRoute, (_req, res) => {
                 res.type('application/yaml').send(swaggerFileContent);
