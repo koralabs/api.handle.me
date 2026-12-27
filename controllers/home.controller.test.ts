@@ -162,34 +162,37 @@ describe('Discovery routes', () => {
 
 describe('Interactive Swagger target', () => {
     // An unmodified testnet Swagger initializer points Execute at Mainnet; the same OpenAPI exports must stay canonical.
-    it.each([['preview', '/'], ['preprod', '/'], ['mainnet', 'https://api.handle.me'], ['', 'https://api.handle.me']])(
-        'targets %s Swagger UI at %s and preserves the downloadable contract', async (network, target) => {
-            const original = process.env.NETWORK;
-            process.env.NETWORK = network;
-            __resetSwaggerCacheForTests();
-            try {
-                const app = await new App({ disableOgmios: true }).initialize();
-                const http = request(app.getServer());
-                const initializer = await http.get('/swagger/swagger-ui-init.js').set('Host', 'untrusted.test.invalid').expect(200);
-                const options = initializer.text.match(/var options = ({[\s\S]*?});\s*url = options\.swaggerUrl/);
-                expect(options).not.toBeNull();
-                expect(JSON.parse(options![1]).swaggerDoc).toEqual({ ...SWAGGER_JSON, servers: [{ url: target }] });
+    it.each([
+        ['preview', { url: '/', description: 'Preview (same origin)' }],
+        ['preprod', { url: '/', description: 'Preprod (same origin)' }],
+        ['mainnet', { url: 'https://api.handle.me' }],
+        ['', { url: 'https://api.handle.me' }]
+    ])('labels the %s Swagger target and preserves the downloadable contract', async (network, server) => {
+        const original = process.env.NETWORK;
+        process.env.NETWORK = network;
+        __resetSwaggerCacheForTests();
+        try {
+            const app = await new App({ disableOgmios: true }).initialize();
+            const http = request(app.getServer());
+            const initializer = await http.get('/swagger/swagger-ui-init.js').set('Host', 'untrusted.test.invalid').expect(200);
+            const options = initializer.text.match(/var options = ({[\s\S]*?});\s*url = options\.swaggerUrl/);
+            expect(options).not.toBeNull();
+            expect(JSON.parse(options![1]).swaggerDoc).toEqual({ ...SWAGGER_JSON, servers: [server] });
 
-                for (const route of ['/openapi.json', '/swagger.json', '/']) {
-                    const response = await http.get(route).set('Accept', 'application/json').expect(200);
-                    expect(response.body).toEqual(SWAGGER_JSON);
-                }
-                for (const route of ['/swagger/swagger.yml', '/']) {
-                    const response = await http.get(route).set('Accept', 'application/yaml').expect(200);
-                    expect(response.text).toBe(SWAGGER_YAML);
-                }
-            } finally {
-                if (original === undefined) delete process.env.NETWORK;
-                else process.env.NETWORK = original;
-                __resetSwaggerCacheForTests();
+            for (const route of ['/openapi.json', '/swagger.json', '/']) {
+                const response = await http.get(route).set('Accept', 'application/json').expect(200);
+                expect(response.body).toEqual(SWAGGER_JSON);
             }
+            for (const route of ['/swagger/swagger.yml', '/']) {
+                const response = await http.get(route).set('Accept', 'application/yaml').expect(200);
+                expect(response.text).toBe(SWAGGER_YAML);
+            }
+        } finally {
+            if (original === undefined) delete process.env.NETWORK;
+            else process.env.NETWORK = original;
+            __resetSwaggerCacheForTests();
         }
-    );
+    });
 });
 
 describe('Discovery middleware', () => {
