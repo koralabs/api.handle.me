@@ -206,11 +206,12 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
 
             const metadata = Object.fromEntries(
                 Object.entries(t?.metadata ?? {})
-                    .filter(([label, labelObj]) => label == '721' && Object.keys(labelObj).some(k => HANDLE_POLICIES.contains(NETWORK as Network, k))) // We only need 721 label
+                    .filter(([label, labelObj]) => label == '721' && labelObj !== null && typeof labelObj === 'object' && Object.keys(labelObj).some(k => HANDLE_POLICIES.contains(NETWORK as Network, k))) // We only need 721 label
                     .map(([label, labelObj]) => {
                         const { version, ...policies } = labelObj as any;
                         const filteredPolicies = Object.fromEntries(
                             Object.entries(policies)
+                                .filter(([, assets]) => assets !== null)
                                 .map(([policyId, assets]) => {
                                     // Only handles in this UTxO
                                     const filteredAssets = Object.fromEntries(Object.entries(assets as any).filter(([assetName]) => handles.flatMap((h) => h[1]).includes(assetName) || handles.flatMap((h) => h[1]).includes(Buffer.from(assetName).toString('hex'))));

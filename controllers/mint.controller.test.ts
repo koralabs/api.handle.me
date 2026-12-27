@@ -1,4 +1,8 @@
 import { HandleType } from '@koralabs/kora-labs-common';
+import express from 'express';
+import request from 'supertest';
+import errorMiddleware from '../middlewares/error.middleware';
+import MintRoute from '../routes/mint.route';
 import MintController from './mint.controller'
 jest.mock('../services/minting.service', () => {
     return {
@@ -45,6 +49,19 @@ describe('Mint Routes Test', () => {
                 status: 400,
                 code: 'handle_type_unsupported_for_mint'
             }));
+        });
+
+        // Missing or non-string types must be rejected as bad requests before the relay.
+        // Without validation, the mounted route returns internal_error from calling .replace().
+        it.each([undefined, null, 7])('returns invalid_handle_type for %j', async (handle_type) => {
+            jest.mocked(mintMySubHandle).mockClear();
+            const app = express();
+            app.use(express.json(), new MintRoute().router, errorMiddleware);
+            const response = await request(app).post('/mint').send({ handle: 'test@handle', handle_type });
+
+            expect(response.status).toBe(400);
+            expect(response.body).toEqual(expect.objectContaining({ error: 'invalid_handle_type' }));
+            expect(mintMySubHandle).not.toHaveBeenCalled();
         });
 
         it('Should mint SubHandle', async () => {

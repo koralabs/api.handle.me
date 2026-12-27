@@ -129,7 +129,7 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
   - `get_policies`
   - `get_stats`
 - `GET /mcp` returns `405` with an SSE-disabled message; streamable HTTP GET transport is not enabled
-- `POST /mint` relay for subhandle minting service (currently rejects `handle_type=handle`)
+- `POST /mint` relay for the SubHandle minting service. A missing or non-string `handle_type` returns HTTP 400 (`invalid_handle_type`); `handle_type=handle` still returns HTTP 400 (`handle_type_unsupported_for_mint`).
 
 ## Contract Slug Naming
 `api.handle.me` follows the shared contract slug naming rule defined in `adahandle-deployments/docs/contract-deployment-pipeline.md`.
@@ -166,7 +166,7 @@ API transition rule:
 ## Rate Limiting and API Keys
 - The app can optionally enable a request rate limiter via `RATE_LIMITER_ENABLED=true`.
 - When enabled, default policy is `5` requests per `1000ms`.
-- Requests with an `api-key` header present in `WHITELISTED_API_KEYS` bypass the limiter.
+- When the limiter is enabled, an `api-key` header bypasses it only when it matches a complete entry in the comma-separated `WHITELISTED_API_KEYS` list. Whitespace surrounding configured entries is ignored.
 - This is not authentication; the API does not require an `api-key` for access by default.
 
 ## Runtime Entrypoints
@@ -191,6 +191,7 @@ API transition rule:
 - Failed transactions are discarded. Successful transactions preserve stream order, resolved spent-input references, datum CBOR, metadata label 721, and Plutus V1/V2/V3 reference-script types before entering the existing repository mutation path.
 - A `WatchTx` `undo` never reverses repository mutations directly. It halts streaming and invokes the existing canonical rollback reconciliation with the full 2,160-block protocol window. Snapshot reimport remains the recovery path when the persisted intersection is unavailable.
 - Before any per-UTxO handle updates, scanners normalize and preload minting data for the full block/scan batch so Handle (`222`) and Virtual SubHandle (`000`) mint records are available regardless of tx/output ordering.
+- A null CIP-25 (`721`) label or policy value is ignored without dropping the Handle output or valid sibling metadata.
 - Minting data is persisted once per batch and then reused during per-UTxO updates to avoid duplicate mint writes while keeping the same ordering guarantees.
 - Missing minting data during handle index updates is treated as a hard failure (scanner invariant), not a soft fallback.
 - Scanner lambda now also owns rollback/reconciliation and reindex checks.
