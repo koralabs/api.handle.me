@@ -1,6 +1,6 @@
 {
-  "commit": "40d8dc4ec442b6eef701c957a7ab28e1a6ca793a",
+  "commit": "1b9ad3f00d29f59bb73cc2f31213b718d95e6aa6",
   "result": "pass",
-  "command": "npm test",
-  "at": "2026-12-27T08:13:48Z"
+  "command": "npm run test:unit",
+  "at": "2026-12-27T12:09:01Z"
 }
