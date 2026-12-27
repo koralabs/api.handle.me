@@ -25,6 +25,7 @@
 
 ## Testing
 - [Credential and Network Isolation](./spec/test-network-isolation.md)
+- [Local guest browser journeys](../browser-tests/README.md)
 
 ## Environment
 - [Environment Variable Glossary](../site.env)
