@@ -181,6 +181,12 @@ class App {
             // Substitute {{version}} so OpenAPI codegen sees a real semver, not a literal placeholder.
             const swaggerFileContent = fs.readFileSync(swaggerFile).toString().replace(/\{\{version\}\}/g, packageJson.version);
             const swaggerDoc = parse(swaggerFileContent);
+            const network = process.env.NETWORK?.toLowerCase();
+            if (network === 'preview' || network === 'preprod') {
+                // Swagger Try it out must target the serving testnet, not the exported Mainnet default.
+                const description = network === 'preview' ? 'Preview (same origin)' : 'Preprod (same origin)';
+                swaggerDoc.servers = [{ url: '/', description }];
+            }
             this.app.get(swaggerSpecRoute, (_req, res) => {
                 res.type('application/yaml').send(swaggerFileContent);
             });
