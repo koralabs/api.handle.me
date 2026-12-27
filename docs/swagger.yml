@@ -72,6 +72,9 @@ paths:
         Supports `initialize`, `ping`, `tools/list`, and `tools/call` methods.
         Exposes read-only tools for handles, holders, and policies (including slot-based handle pagination).
         For MCP `search_handles`, `page` and `slot_number` are mutually exclusive.
+        `get_handle` and `get_handle_utxo` reject missing, empty or non-string `handle` arguments as tool errors.
+        An unresolved nonempty string returns a null Handle or UTxO; it does not validate mint eligibility.
+        Index freshness is reported in `structuredContent.status`, separately from the HTTP status.
       parameters:
       - name: MCP-Protocol-Version
         in: header
@@ -541,7 +544,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Handle"
         '404':
-          description: Handle not found (invalid shape, unminted, or protected). The `docs` field of the error body links to the relevant explanation.
+          description: Malformed and unminted names both return `handle_not_found` with a Handle FAQ link. Stored names are looked up before name validation.
           content:
             application/json:
               schema:
