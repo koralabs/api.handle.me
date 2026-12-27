@@ -20,6 +20,7 @@
         "test:snapshot-transactions": "node --require ./tests/network-guard.cjs tests/run-tests.cjs native",
         "test:unit": "npm run test:guard && node --require ./tests/network-guard.cjs tests/run-tests.cjs unit",
         "test:e2e": "node --require ./tests/network-guard.cjs tests/run-tests.cjs e2e",
+        "test:mcp-consumer": "node --require ./tests/network-guard.cjs --import tsx --test --test-isolation=none tests/mcp-consumer.node-test.mjs",
         "test:critical": "node --require ./tests/network-guard.cjs tests/run-tests.cjs critical",
         "test:container": "bash ./shell/test-container.sh",
         "build:lambda": "bash shell/build-lambda.sh",
@@ -67,6 +68,7 @@
     "devDependencies": {
         "@aws-sdk/client-s3": "^3.1068.0",
         "@eslint/js": "^10.0.1",
+        "@modelcontextprotocol/sdk": "1.32.2",
         "@rollup/plugin-commonjs": "^29.0.3",
         "@rollup/plugin-json": "^6.1.0",
         "@rollup/plugin-node-resolve": "^15.2.3",
