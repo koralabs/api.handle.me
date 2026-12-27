@@ -1,6 +1,6 @@
 {
-  "commit": "7f5662b6a0e4c3cb156b44ac692c75fbe8da587b",
+  "commit": "866b4b6fd6e78c896eb19b5c41c3ba2e795aba73",
   "result": "pass",
-  "command": "npm test",
-  "at": "2026-12-26T21:53:59Z"
+  "command": "bash -c npm run test:mcp-consumer && env -u NETWORK npm test",
+  "at": "2026-12-27T02:13:37Z"
 }
