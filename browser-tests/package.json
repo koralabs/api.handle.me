@@ -1,0 +1,11 @@
+{
+  "name": "handles-api-guest-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:guest": "cd .. && node --require ./tests/network-guard.cjs --import tsx browser-tests/node_modules/@playwright/test/cli.js test --config browser-tests/playwright.config.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}
