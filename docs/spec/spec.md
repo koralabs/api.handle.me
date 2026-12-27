@@ -96,6 +96,11 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
 - `GET /handles/:handle/subhandle-settings/utxo` subhandle settings UTxO
 - `GET /handles/:handle/subhandles` list child subhandles (`?type=virtual|nft`)
 
+#### Handle lookup is not a mint-availability check
+
+- REST resolves an indexed Handle before applying any name-shape or protected-word checks. For `GET /handles/:handle` and its single-Handle views, malformed names and valid unminted names both return HTTP `404` with `error: handle_not_found` and the Handle FAQ link. An otherwise valid unindexed name rejected for legal reasons returns `451`, not the ordinary miss. Exact historical indexed spellings (including single-character Handles) remain resolvable. Explicit hex lookup requires the exact stored asset hex, including its label when present.
+- MCP `get_handle` and `get_handle_utxo` are index reads, not REST validation or mint-availability checks. A missing, empty or non-string `handle` argument gives a tool error (`isError: true`). A nonempty string that does not resolve, including malformed name spellings, returns `handle: null` or `utxo: null`. Use `structuredContent.status` to distinguish a current miss (`200`) from an incomplete index (`202`) or active reindex (`503`), even though the JSON-RPC tool response travels over HTTP `200`. A miss does not certify that the name is valid, available or unrestricted.
+
 ### Handles Deprecated Aliases (still routed)
 - `GET /handles/:handle/subhandle_settings`
 - `GET /handles/:handle/subhandle_settings/utxo`
@@ -285,6 +290,8 @@ must not remove or replay valid tracked ownership. Assertions must not pin inter
 helper argument counts; admission parameters are not a persisted-state contract.
 
 The [HTTP consumer journeys](../../tests/api-consumer.e2e.test.ts) exercise the shipped Express routes against real loopback Valkey with synthetic Preview blocks. They verify name, exact asset hex, UTxO, datum and reverse lookup consistency across ownership changes, and distinguish lookup failures and provisional reads from a successful retry. Run locally with `npm run test:e2e -- --runTestsByPath tests/api-consumer.e2e.test.ts`. This is offline coverage: no chain provider, transaction submission or deployed service is exercised.
+
+The local MCP consumer journey (`npm run test:mcp-consumer`) connects the pinned MCP SDK to `/mcp` over loopback and discovers the Handle lookup tool before invoking it. It distinguishes a tool-argument error, an ordinary miss, a maintenance result and a recovered resolution. In MCP these are tool results: index freshness lives in `structuredContent.status`, not in the HTTP status of a successful JSON-RPC exchange. Use `NETWORK=preprod` for the synthetic Preprod namespace; the default is Preview. This runner does not load `.env` and is not called by Actions.
 
 ## Environment Variables
 See `site.env` for the operator-facing glossary. Commonly used ones include:
