@@ -118,6 +118,10 @@ export class ApiError extends HttpException {
         );
     }
 
+    static invalidMintHandleType(): ApiError {
+        return new ApiError(400, 'invalid_handle_type', "handle_type is required and must be one of 'virtual_subhandle' or 'nft_subhandle'.");
+    }
+
     static handleTypeUnsupportedForMint(): ApiError {
         return new ApiError(
             400,

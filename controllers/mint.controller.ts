@@ -25,6 +25,10 @@ class MintController {
                 throw ApiError.handleTypeUnsupportedForMint();
             }
 
+            if (typeof handle_type !== 'string') {
+                throw ApiError.invalidMintHandleType();
+            }
+
             const subHandleType = handle_type.replace('_subhandle', '');
 
             const results = await mintMySubHandle({

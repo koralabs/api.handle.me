@@ -245,8 +245,13 @@ describe('Preprod scanner on Demeter REST', () => {
         expect(cursor()).toEqual(at(chain[99]));
     });
 
-    // Invariant: when Koios fails, block tx, tx, script and datum reads fall back to Demeter and index the handle.
-    it('indexes a block through Demeter fallbacks during a Koios outage', async () => {
+    // A Koios outage uses Demeter REST and still commits the Handle and cursor when CIP-25 is missing at either level.
+    // Without the null guards the corresponding cases throw before storing the output or advancing the cursor.
+    it.each([
+        ['valid metadata', metadata['721'], metadata],
+        ['a null CIP-25 label', null, {}],
+        ['a null Handle policy', { [policy]: null }, {}]
+    ])('indexes a block through Demeter fallbacks with %s during a Koios outage', async (_label, label, expectedMetadata) => {
         const blocks = chainOf(200);
         blocks[1].tx_count = 1;
         useChain(blocks);
@@ -258,14 +263,14 @@ describe('Preprod scanner on Demeter REST', () => {
             if (path.endsWith('/txs')) return json([]);
             if (path === '/txs/tx1') return json({ block: chain[1].hash, block_height: chain[1].height, slot: chain[1].slot, asset_mint_or_burn_count: 1 });
             if (path === '/txs/tx1/utxos') return json({ inputs: [{ tx_hash: 'seed', output_index: 0, amount: [{ unit: 'lovelace', quantity: '2000000' }] }], outputs: [{ output_index: 0, address, amount, data_hash: 'datum1', inline_datum: null, reference_script_hash: 'script1' }] });
-            if (path === '/txs/tx1/metadata') return json([{ label: '721', json_metadata: metadata['721'] }]);
+            if (path === '/txs/tx1/metadata') return json([{ label: '721', json_metadata: label }]);
             if (path === '/scripts/script1/cbor') return json({ cbor: '4e4d01000033222220051200120011' });
             if (path === '/scripts/script1') return json({ type: 'plutusV3' });
             if (path === '/scripts/datum/datum1/cbor') return json({ cbor: 'd87980' });
             return undefined;
         };
         await run();
-        expect(repo.getUTxO('tx1#0')).toEqual(expect.objectContaining({ blockHash: chain[1].hash, datum: 'd87980', script: expect.objectContaining({ type: 'plutusV3' }) }));
+        expect(repo.getUTxO('tx1#0')).toEqual(expect.objectContaining({ blockHash: chain[1].hash, datum: 'd87980', metadata: expectedMetadata, script: expect.objectContaining({ type: 'plutusV3' }) }));
         expect(repo.getHandle('rollback')?.utxo).toBe('tx1#0');
         expect(cursor()).toEqual(at(chain[200]));
         expect(store.getValuesFromOrderedSet(IndexNames.UTXO_SLOT, 0)).toEqual(['tx1#0']);
