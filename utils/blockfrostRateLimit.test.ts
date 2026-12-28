@@ -75,6 +75,40 @@ it('extends the hold when an in-flight response body arrives later', async () =>
     expect(starts).toEqual([epoch, epoch + 10_000]);
 });
 
+// Invariant: a block's transaction list is complete or an error; a first-page 404 still returns no rows.
+// Failure caught: a late 404 discards a full page and reports an empty block, or page two starts before Retry-After.
+// Negative controls: removing the guard resolves the late-404 case to []; applying it to page one breaks the first-404 case.
+it.each(['complete', 'late 404', 'first 404'] as const)('handles Mainnet block transaction pagination: %s', async outcome => {
+    process.env.NETWORK = 'mainnet';
+    jest.isolateModules(() => { helpers = require('./helpers'); });
+    const block = 'ab'.repeat(32);
+    const firstPage = Array.from({ length: 100 }, (_, i) => (i + 1).toString(16).padStart(64, '0'));
+    const lastHash = 'cd'.repeat(32);
+    const url = `https://cardano-mainnet.blockfrost.io/api/v0/blocks/${block}/txs?order=asc&count=100&page=`;
+    const calls: { url: string; at: number }[] = [];
+    global.fetch = jest.fn(async input => {
+        calls.push({ url: String(input), at: Date.now() });
+        if (outcome === 'first 404') return reply({ error: 'not found' }, 404);
+        if (calls.length === 1) return reply(firstPage, 200, { 'Retry-After': '4' });
+        return outcome === 'late 404' ? reply({ error: 'not found' }, 404) : reply([lastHash]);
+    });
+    const settled = helpers.fetchBlockfrostTxHashes([block]).then(rows => ({ rows }), (error: unknown) => ({ error }));
+    const firstCall = { url: `${url}1`, at: epoch };
+    await jest.advanceTimersByTimeAsync(3999);
+    expect(calls).toEqual([firstCall]);
+    if (outcome === 'first 404') {
+        expect(await settled).toEqual({ rows: [] });
+        return;
+    }
+    await jest.advanceTimersByTimeAsync(101);
+    if (outcome === 'complete') {
+        expect(await settled).toEqual({ rows: [...firstPage, lastHash].map(tx_hash => ({ block_hash: block, tx_hash })) });
+    } else {
+        expect(await settled).toMatchObject({ error: { message: `Incomplete block transaction list for blocks/${block}/txs (page 2, HTTP 404)` } });
+    }
+    expect(calls).toEqual([firstCall, { url: `${url}2`, at: epoch + 4000 }]);
+});
+
 // Invariant: the final response establishes a provider hold even when no local retry remains.
 // Failure: recording the hold only inside the retry branch loses terminal-error waits.
 it('retains a final pagination retry hold for the next unrelated caller', async () => {
