@@ -395,6 +395,33 @@ describe('helper tests', () => {
         });
     });
 
+    describe('nullable CIP-25 provider metadata', () => {
+        const policy = 'f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a';
+        const asset = { policy_id: policy, asset_name: '616c706861', quantity: '1', decimals: 0, fingerprint: '' };
+        const txHash = 'a1'.repeat(32);
+        const entry = { [policy]: { alpha: { name: '$alpha', image: 'ipfs://fixture' } } };
+        const tx = {
+            tx_hash: txHash, block_hash: 'b2'.repeat(32), absolute_slot: 123, block_height: 1,
+            reference_inputs: [], inputs: [], assets_minted: [asset],
+            outputs: [{ tx_hash: txHash, tx_index: 0, value: '1000000', asset_list: [asset],
+                payment_addr: { bech32: 'fixture-owner', cred: '' }, datum_hash: null, stake_addr: null,
+                inline_datum: null, reference_script: null }]
+        } satisfies Omit<KoiosTxInfo, 'metadata'>;
+
+        // Null label or policy data must not stop output indexing or discard a valid sibling.
+        // Removing either guard makes its corresponding row throw before producing the output.
+        it.each([
+            ['null label', null, {}],
+            ['null Handle policy', { [policy]: null }, {}],
+            ['null sibling policy', { ...entry, ['0'.repeat(56)]: null }, { '721': entry }]
+        ])('keeps the Handle output with a %s', (_label, label, expectedMetadata) => {
+            const metadata = { '721': label } as KoiosTxInfo['metadata'];
+            expect(buildUTxOsFromKoiosTxs([{ ...tx, metadata }])).toEqual([
+                expect.objectContaining({ id: `${txHash}#0`, handles: [[policy, [asset.asset_name]]], metadata: expectedMetadata })
+            ]);
+        });
+    });
+
     // Invariant: two MintingData objects that differ only in property-insertion
     // order must serialize to the same string, so Redis SADD on IndexNames.MINT
     // deduplicates when a block is replayed after a crash. Failure mode: if
