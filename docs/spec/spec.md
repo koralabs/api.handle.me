@@ -90,7 +90,7 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
 - `POST /handles/list` batch lookup/reverse-lookup by filter type
 - `GET /handles/:handle` handle details (supports `?hex=true`)
 - `GET /handles/:handle/utxo` UTxO payload for current handle location
-- `GET /handles/:handle/personalized` personalization payload
+- `GET /handles/:handle/personalized` personalization payload; a reference token with no readable datum yields the stored personalization, or `{}`
 - `GET /handles/:handle/personalized/utxo` reference token UTxO
 - `GET /handles/:handle/subhandle-settings` subhandle settings
 - `GET /handles/:handle/subhandle-settings/utxo` subhandle settings UTxO
@@ -298,4 +298,4 @@ See `site.env` for the operator-facing glossary. Commonly used ones include:
 
 ## Reference and virtual datum sources
 
-A datum on a reference (`LBL_100`) or virtual (`LBL_000`) token is applied only when the token is held at a script listed in `utils/datumCustody.ts` (Mainnet; other networks are not yet listed). A token arriving from an unlisted holding stays unapplied even at a listed script (`unverified_datum` on the output), including within one block. Otherwise the handle keeps its last applied values and pointers, the last applied output stays stored so reindex and snapshot replay reproduce them, the record is marked `unverified_datum`, and one `handle.unverifiedDatum` error is logged per handle (a reindex or snapshot replay logs one summary instead). A rebuild from unspent outputs alone cannot recompute those values: a virtual SubHandle then stays taken with no address, never the holder's.
+A datum on a reference (`LBL_100`) or virtual (`LBL_000`) token is applied only when the token is held at a script listed in `utils/datumCustody.ts` (Mainnet; other networks are not yet listed). A token arriving from an unlisted holding stays unapplied even at a listed script (`unverified_datum` on the output), including within one block. Otherwise the handle keeps its last applied values and pointers, the last applied output stays stored so reindex and snapshot replay reproduce them, the record is marked `unverified_datum`, and one `handle.unverifiedDatum` error is logged per handle (a reindex or snapshot replay logs one summary instead). A snapshot restore reads these records before it clears the namespace and carries them over. A rebuild from unspent outputs alone cannot recompute those values: a virtual SubHandle then stays taken with no address, never the holder's.

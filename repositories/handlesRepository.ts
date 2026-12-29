@@ -1378,10 +1378,11 @@ export class HandlesRepository {
 
     public async getPersonalization(handle: StoredHandle | null | undefined): Promise<IPersonalization | undefined> {
         let personalization = handle?.personalization;
-        if (handle?.reference_utxo) {
-            const refUtxo = this.getUTxO(handle?.reference_utxo)
+        const refUtxo = handle?.reference_utxo ? this.getUTxO(handle.reference_utxo) : null;
+        // A reference token without a readable datum has nothing newer to say than the stored record.
+        if (handle && refUtxo?.datum) {
             Logger.local(`'REFUTXO', ${refUtxo}`)
-            const { projectAttributes } = this.buildPersonalizationData(handle, refUtxo?.datum!);
+            const { projectAttributes } = this.buildPersonalizationData(handle, refUtxo.datum);
             Logger.local(`'PROJECTATTRIBUTES', ', ${projectAttributes}`)
             personalization = await this._buildPersonalization({ 
                 personalizationDatum: projectAttributes!, 
