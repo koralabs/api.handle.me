@@ -56,6 +56,17 @@ describe('helpers pagination tests', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    // The scanner reads forward blocks by hash, the rollback check by height. Neither may take a late 404 for the chain tip.
+    it.each(['blocks/abc/next', 'blocks/123/next'])('rejects a later 404 for %s but accepts ordinary endings', async (path) => {
+        const first = Array.from({ length: 100 }, (_, i) => `item-${i}`);
+        global.fetch = jest.fn().mockResolvedValueOnce(jsonResponse(first)).mockResolvedValueOnce(jsonResponse([], 404)) as any;
+        await expect(fetchPaginatedResults<string>(path)).rejects.toThrow('Incomplete block list');
+        global.fetch = jest.fn().mockResolvedValueOnce(jsonResponse(first)).mockResolvedValueOnce(jsonResponse([])) as any;
+        await expect(fetchPaginatedResults<string>(path)).resolves.toEqual(first);
+        global.fetch = jest.fn().mockResolvedValue(jsonResponse([], 404)) as any;
+        await expect(fetchPaginatedResults<string>(path)).resolves.toEqual([]);
+    });
+
     it('fetchPaginatedResults should retry then throw on persistent non-success status', async () => {
         const pageItems = new Array(100).fill(null).map((_, index) => `${index}`);
         const fetchMock = jest
