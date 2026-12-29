@@ -2,6 +2,7 @@ import * as common from '@koralabs/kora-labs-common';
 import { AssetNameLabel, decodeAddress, EMPTY, getSlotNumberFromDate, HandleType, IndexNames, LockedLambdaReason, Logger } from '@koralabs/kora-labs-common';
 import * as crypto from 'crypto';
 import * as config from '../../config';
+import * as helpers from '../../utils/helpers';
 import * as ogmiosUtils from '../../services/ogmios/utils';
 import * as ipfs from '../../utils/ipfs';
 import { HandlesRepository, RewoundHandle, UpdatedOwnerHandle } from '../handlesRepository';
@@ -68,6 +69,46 @@ const buildUtxo = (assetName: string, slot: number, datum?: string) =>
 describe('HandlesRepository branch tests', () => {
     afterEach(() => {
         jest.restoreAllMocks();
+    });
+
+    it.each([
+        ['legacy', Buffer.from('alpha').toString('hex'), 'alpha'],
+        ['CIP-68', `${AssetNameLabel.LBL_222}${Buffer.from('alpha').toString('hex')}`, `${AssetNameLabel.LBL_222}${Buffer.from('alpha').toString('hex')}`]
+    ])('indexes a %s Handle whose CIP-25 asset value is null', (_kind, assetName, metadataKey) => {
+        const store = buildStoreMock();
+        const repo = new HandlesRepository(store);
+        // The real store answers an empty set, not undefined, for a holder with no Handles yet.
+        store.getValuesFromIndexedSet.mockReturnValue(new Set());
+        const [utxo] = helpers.buildUTxOsFromKoiosTxs([{
+            tx_hash: 'ab'.repeat(32),
+            absolute_slot: 100,
+            block_hash: 'hash',
+            block_height: 1,
+            assets_minted: [{ policy_id: policy, asset_name: assetName, quantity: '1' }],
+            metadata: { '721': { [policy]: { [metadataKey]: null } } },
+            outputs: [{ tx_hash: 'ab'.repeat(32), tx_index: 0, value: '1500000', payment_addr: { bech32: address }, asset_list: [{ policy_id: policy, asset_name: assetName }] }]
+        }] as any);
+        // The null must reach the repository, otherwise this test proves nothing about it.
+        expect(utxo.metadata).toEqual({ '721': { [policy]: { [metadataKey]: null } } });
+
+        repo.updateHandleIndexes(utxo, new Map([['alpha', [{ created_slot: 100, metadata: utxo.metadata, txHash: utxo.tx_id }]]]) as any);
+
+        const stored = store.setHashOnIndex.mock.calls.filter(([index]: [IndexNames]) => index === IndexNames.HANDLE);
+        expect(stored).toHaveLength(1);
+        expect(stored[0][1]).toBe('alpha');
+        expect(stored[0][2]).toEqual(expect.objectContaining({
+            name: 'alpha',
+            hex: assetName,
+            policy,
+            utxo: `${'ab'.repeat(32)}#0`,
+            resolved_addresses: { ada: address },
+            image: '',
+            standard_image: '',
+            version: 0,
+            amount: 1,
+            created_slot_number: 100,
+            updated_slot_number: 100
+        }));
     });
 
     it('decrements amount and re-saves handle when burning one of many tokens', () => {
