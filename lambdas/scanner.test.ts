@@ -2017,8 +2017,8 @@ describe('Scanner lambda unit tests', () => {
         expect(mockedHelpers.fetchPaginatedResults).toHaveBeenCalledWith('blocks/4980/next', Infinity, { minIntervalMs: 0, beforeStart: expect.any(Function) });
     });
 
-    it('scan tolerates null block_txs responses', async () => {
-        const { handlesRepo, scannerModule } = setup();
+    it('scan leaves the cursor unchanged for a null first block_txs page', async () => {
+        const { handlesRepo, store, scannerModule } = setup();
         handlesRepo.getMetrics.mockReturnValue({ currentBlockHash: 'start_hash', lockLambdas: LockedLambdaReason.UNLOCKED });
         mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_newer', slot: 101, confirmations: 5 }] as never);
         mockedHelpers.fetchKoios.mockImplementation(async (path: string) => {
@@ -2027,9 +2027,11 @@ describe('Scanner lambda unit tests', () => {
         });
         mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([] as never);
 
-        await scannerModule.Internal.scan();
+        await expect(scannerModule.Internal.scan()).resolves.toBe(false);
 
-        expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).toHaveBeenCalledWith([], expect.anything());
+        expect(store.recordScannedBlock).not.toHaveBeenCalledWith(101, 'block_newer');
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'block_newer' }));
+        expect(handlesRepo.addUTxOsWithMintDataAndUpdateIndexes).not.toHaveBeenCalled();
         expect(handlesRepo.removeUTxOs).not.toHaveBeenCalled();
     });
 
