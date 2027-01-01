@@ -1161,7 +1161,8 @@ export class HandlesRepository {
                             }
 
                             if (!utxo.datum) {
-                                Logger.log({ message: `No datum for SubHandle token ${handle.name}`,  category: LogCategory.ERROR, event: 'processScannedHandleInfo.subHandle.noDatum'});
+                                // INFO: the holder controls this token's datum, so none is valid chain state, not a fault.
+                                Logger.log({ message: `No datum for SubHandle token ${handle.name}`, category: LogCategory.INFO, event: 'processScannedHandleInfo.subHandle.noDatum'});
                                 // No settings datum to parse, but the registry must still record this 001
                                 // token's PRESENCE — the registry value tracks CIP-67 label prefixes, not
                                 // datum validity. `break` out of the switch (NOT `continue`) so the

@@ -412,7 +412,8 @@ describe('HandlesRepository branch tests', () => {
 
         expect(loggerSpy).toHaveBeenCalledWith(
             expect.objectContaining({
-                event: 'processScannedHandleInfo.subHandle.noDatum'
+                event: 'processScannedHandleInfo.subHandle.noDatum',
+                category: 'INFO' // valid chain state must never raise an alert per token
             })
         );
         // The registry tracks token PRESENCE, not datum validity — a datum-less 001 must still be
