@@ -6,6 +6,7 @@ import { MessageChannel, receiveMessageOnPort, Worker } from 'worker_threads';
 import { inflate } from 'zlib';
 import { objectStoreConfig } from '@koralabs/kora-labs-common/aws';
 import { DISABLE_HANDLES_SNAPSHOT, NODE_ENV, getSnapshotUrl } from '../../config';
+import { fetchSnapshot } from '../../utils/snapshotAdmission';
 import { handleEraBoundaries, MAX_SETS_PER_PIPE, META_INDEXES, ORDERED_SLOTS } from '../../config/constants';
 import { getHandleNameFromAssetName } from '../../services/ogmios/utils';
 import { canonicalJsonStringify } from '../../utils/helpers';
@@ -253,7 +254,7 @@ export class RedisHandlesStore implements IApiStore {
             throw new Error('Snapshot scanner lease belongs to another invocation; original cache preserved');
         }
         const existing = Object.keys(originalProgress).length ? originalProgress : null;
-        const response = await fetch(url);
+        const response = await fetchSnapshot(url);
         let id: string;
         let slot: number;
         let snapshot: import('../../utils/verifiedSnapshot').VerifiedHandleFileContent | undefined;
@@ -263,12 +264,21 @@ export class RedisHandlesStore implements IApiStore {
             digest = createHash('sha256').update(bytes).digest('hex');
             const candidate: unknown = JSON.parse((await promisify(inflate)(bytes)).toString('utf8'));
             validateSnapshot(candidate, currentUTxOSchemaVersion);
+            const currentSlot = Number(originalMetrics.currentSlot ?? 0);
+            if (candidate.slot === 0 || candidate.slot < currentSlot ||
+                (candidate.slot === currentSlot && candidate.hash.toLowerCase() !== originalMetrics.currentBlockHash?.toLowerCase())) {
+                throw new Error('Snapshot cursor is unusable, older or conflicting; original cache preserved');
+            }
             snapshot = candidate;
             id = candidate.hash;
             slot = candidate.slot;
         } else if (response.status === 404 && !existing && Object.keys(originalMetrics).length === 0) {
-            id = handleEraBoundaries[NETWORK].id;
-            slot = handleEraBoundaries[NETWORK].slot;
+            const genesis = handleEraBoundaries[NETWORK];
+            if (!genesis || !Number.isSafeInteger(genesis.slot) || genesis.slot <= 0 || !/^[a-f0-9]{64}$/i.test(genesis.id)) {
+                throw new Error(`Snapshot unavailable (404): no usable genesis for ${NETWORK}; original cache preserved`);
+            }
+            id = genesis.id;
+            slot = genesis.slot;
         } else {
             throw new Error(`Snapshot unavailable (${response.status}); original cache preserved`);
         }
@@ -290,10 +300,14 @@ export class RedisHandlesStore implements IApiStore {
         }
         const owner = randomUUID();
         const fence = { key: ownerKey, owner, scannerKey, scannerOwner: scannerOwner ?? owner, ownsScannerLease: scannerOwner === null };
+        // Legacy Preprod 404s wrote metrics but no data. For a fresh recovery, compare those
+        // metrics as usual and require every other data root to be empty. Resume has its own digest.
+        const legacyGenesis = !existing && originalMetrics.currentSlot === '0' && originalMetrics.currentBlockHash === '';
         const admitted = this.redisClientCall('snapshotClaim', {
             fence, scannerOriginal: scannerOwner, metricsKey: getApiMetricsKey(), progressKey, originalMetrics, originalProgress,
             // A missing snapshot may initialize genesis ONLY when no original data exists.
-            requireEmpty: !snapshot, pattern: getApiNamespaceScanPattern(), dataRoots: this.snapshotDataRoots()
+            requireEmpty: !snapshot || legacyGenesis, pattern: getApiNamespaceScanPattern(),
+            dataRoots: this.snapshotDataRoots().filter(root => !legacyGenesis || root !== getApiMetricsKey())
         });
         if (!admitted) throw new Error('Snapshot original image or ownership changed; original cache preserved');
         this.snapshotFence = fence;

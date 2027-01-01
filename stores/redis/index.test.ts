@@ -76,10 +76,16 @@ describe('RedisHandlesStore critical path tests', () => {
         jest.spyOn(store as any, 'redisClientCall').mockReturnValue([
             { field: 'e2eg5cwy603gxhb', value: '00003090000041c0' },
             { field: 'e2ersofzduj7n1o', value: '00003090' },
+            { field: 'e2e7ybbuaq0um4u', value: '00001070000041c0' },
             { field: 'elk', value: '00003090' }
         ]);
 
-        expect({ ...store.getAllHandleRegistryLabels() }).toEqual({ e2eg5cwy603gxhb: '000041c0', elk: '00003090' });
+        expect({ ...store.getAllHandleRegistryLabels() }).toEqual({
+            e2eg5cwy603gxhb: network === 'preview' ? '000041c0' : '00003090000041c0',
+            ...(network === 'preview' ? {} : { e2ersofzduj7n1o: '00003090' }),
+            e2e7ybbuaq0um4u: network === 'preprod' ? '000041c0' : '00001070000041c0',
+            elk: '00003090'
+        });
     });
 
     it('initializes a worker once and handles worker lifecycle hooks', () => {
@@ -344,10 +350,7 @@ describe('RedisHandlesStore critical path tests', () => {
         const compressed = deflateSync(Buffer.from(JSON.stringify(snapshot)));
         const ab = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
 
-        global.fetch = jest.fn().mockResolvedValue({
-            status: 200,
-            arrayBuffer: async () => ab
-        }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(Buffer.from(ab)));
 
         const addUtxo = jest.fn();
         const updateHandleIndexes = jest.fn();
@@ -391,12 +394,7 @@ describe('RedisHandlesStore critical path tests', () => {
             mintingData: {},
             utxoSchemaVersion: 1
         })));
-        const ab = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
-
-        global.fetch = jest.fn().mockResolvedValue({
-            status: 200,
-            arrayBuffer: async () => ab
-        }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(compressed));
         const addUtxo = jest.fn();
         const updateHandleIndexes = jest.fn();
 
@@ -423,9 +421,7 @@ describe('RedisHandlesStore critical path tests', () => {
         });
         jest.spyOn(store, 'getUTxOSchemaVersion').mockReturnValue(1);
         const setMetricsSpy = jest.spyOn(store, 'setMetrics').mockImplementation(jest.fn());
-        global.fetch = jest.fn().mockResolvedValue({
-            status: 404
-        }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(null, { status: 404 }));
         const addUtxo = jest.fn();
         const updateHandleIndexes = jest.fn();
 
@@ -434,6 +430,8 @@ describe('RedisHandlesStore critical path tests', () => {
         expectReadOnlySnapshotAttempt(redisSpy);
         expect(setMetricsSpy).not.toHaveBeenCalled();
         metrics = {};
+        // Exercise empty-cache admission with a usable synthetic boundary even on Preprod.
+        const boundary = jest.replaceProperty(handleEraBoundaries, network, { slot: 42, id: 'cd'.repeat(32) });
         await expect(store.tryPopulateFromS3UTxOs({} as any)).rejects.toThrow('original cache preserved');
         expect(setMetricsSpy).not.toHaveBeenCalled();
         admitted = true;
@@ -451,7 +449,8 @@ describe('RedisHandlesStore critical path tests', () => {
             currentSlot: result.slot,
             utxoSchemaVersion: 1
         }));
-        expect(result).toEqual(handleEraBoundaries[network as keyof typeof handleEraBoundaries]);
+        expect(result).toEqual({ slot: 42, id: 'cd'.repeat(32) });
+        boundary.restore();
         expect(redisSpy).toHaveBeenCalledWith('snapshotClaim', expect.objectContaining({
             originalMetrics: {}, originalProgress: {}, requireEmpty: true
         }));
@@ -476,12 +475,7 @@ describe('RedisHandlesStore critical path tests', () => {
             verification,
             utxoSchemaVersion: 1
         })));
-        const ab = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
-
-        global.fetch = jest.fn().mockResolvedValue({
-            status: 200,
-            arrayBuffer: async () => ab
-        }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(compressed));
         const addUtxo = jest.fn();
         const updateHandleIndexes = jest.fn();
 
@@ -537,7 +531,7 @@ describe('RedisHandlesStore critical path tests', () => {
         };
         const compressed = deflateSync(Buffer.from(JSON.stringify(snapshot)));
         const ab = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
-        global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => ab }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(Buffer.from(ab)));
 
         staleDigest = createHash('sha256').update(compressed).digest('hex');
         const addUtxo = jest.fn();
@@ -595,7 +589,7 @@ describe('RedisHandlesStore critical path tests', () => {
         };
         const compressed = deflateSync(Buffer.from(JSON.stringify(snapshot)));
         const ab = compressed.buffer.slice(compressed.byteOffset, compressed.byteOffset + compressed.byteLength);
-        global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => ab }) as any;
+        global.fetch = jest.fn().mockImplementation(async () => new Response(Buffer.from(ab)));
 
         const addUtxo = jest.fn();
         const updateHandleIndexes = jest.fn();

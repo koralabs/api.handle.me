@@ -2411,12 +2411,14 @@ describe('Scanner lambda unit tests', () => {
     });
 
     // Koios answers at most 1000 rows per request. Fake that cap, and answer tx_info for any hash.
-    const fakeKoiosWithRowCap = (txsByBlock: Record<string, number>, onTxInfo?: (body: string) => Promise<void>) => {
+    const fakeKoiosWithRowCap = (txsByBlock: Record<string, number>, onTxInfo?: (body: string) => Promise<void>, defect?: 'overlap' | 'empty body') => {
         const rows = Object.entries(txsByBlock).flatMap(([block_hash, n]) =>
             Array.from({ length: n }, (_, i) => ({ block_hash, tx_hash: `${block_hash}_tx${String(i).padStart(61 - block_hash.length, '0')}` })));   // 64-char hashes, like real ones
+        if (defect === 'overlap') rows[1000] = rows[999]; // Same block; the page count still matches tx_count.
         mockedHelpers.fetchKoios.mockImplementation(async (path: string, _method?: string, body?: string) => {
             if (path.startsWith('block_txs')) {
                 const offset = Number(new URLSearchParams(path.split('?')[1] ?? '').get('offset') ?? 0);
+                if (defect === 'empty body' && offset === 1000) return null as never;
                 const wanted = new Set(JSON.parse(body ?? '{}')._block_hashes);
                 return rows.filter((r) => wanted.has(r.block_hash)).slice(offset, offset + 1000) as never;
             }
@@ -2449,6 +2451,48 @@ describe('Scanner lambda unit tests', () => {
         const txInfoHashes = mockedHelpers.fetchKoios.mock.calls.filter((c) => c[0] === 'tx_info').flatMap((c) => JSON.parse(c[2] as string)._tx_hashes);
         expect(new Set(txInfoHashes).size).toBe(1200);
     }, 20_000);
+
+    // Full pages need a terminal probe. An overlapping page must not count a duplicate as the missing tx.
+    it.each([1000, 2000, 2001])('scan preserves all %i hashes across full block_txs pages', async (count) => {
+        const { handlesRepo, store, scannerModule } = setup();
+        handlesRepo.getMetrics.mockReturnValue({ currentBlockHash: 'start_hash', lockLambdas: LockedLambdaReason.UNLOCKED });
+        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_a', slot: 100, confirmations: 5, tx_count: count }] as never);
+        fakeKoiosWithRowCap({ block_a: count });
+        jest.useFakeTimers();
+        try {
+            const scanning = scannerModule.Internal.scan();
+            await jest.runAllTimersAsync();
+            await scanning;
+        } finally {
+            jest.useRealTimers();
+        }
+        const calls = mockedHelpers.fetchKoios.mock.calls;
+        expect(calls.filter(([path]) => path.startsWith('block_txs')).map(([path]) => path)).toEqual(
+            ['block_txs', 'block_txs?offset=1000', ...(count >= 2000 ? ['block_txs?offset=2000'] : [])]);
+        const batches = calls.filter(([path]) => path === 'tx_info').map(([, , body]) => JSON.parse(body as string)._tx_hashes as string[]);
+        expect(Math.max(...batches.map((batch) => batch.length))).toBeLessThanOrEqual(35);
+        expect(batches.flat().sort()).toEqual(Array.from({ length: count }, (_, i) => `block_a_tx${String(i).padStart(54, '0')}`));
+        expect(store.recordScannedBlock).toHaveBeenCalledWith(100, 'block_a');
+    });
+
+    it.each(['overlap', 'empty body'] as const)('scan refuses a bad continuation after full block_txs pages: %s', async (defect) => {
+        const { handlesRepo, store, scannerModule } = setup();
+        handlesRepo.getMetrics.mockReturnValue({ currentBlockHash: 'start_hash', lockLambdas: LockedLambdaReason.UNLOCKED });
+        mockedHelpers.fetchPaginatedResults.mockResolvedValue([{ hash: 'block_a', slot: 100, confirmations: 5, tx_count: defect === 'overlap' ? 2000 : undefined }] as never);
+        fakeKoiosWithRowCap({ block_a: 2000 }, undefined, defect);
+        jest.useFakeTimers();
+        try {
+            const scanning = scannerModule.Internal.scan();
+            await jest.runAllTimersAsync();
+            await scanning;
+        } finally {
+            jest.useRealTimers();
+        }
+        expect(store.recordScannedBlock).not.toHaveBeenCalledWith(100, 'block_a');
+        expect(handlesRepo.setMetrics).not.toHaveBeenCalledWith(expect.objectContaining({ currentBlockHash: 'block_a' }));
+        expect(mockedHelpers.fetchKoios.mock.calls.map(([path]) => path)).toEqual(['block_txs', 'block_txs?offset=1000']);
+        expect(mockedHelpers.fetchBlockfrostTxHashes).not.toHaveBeenCalled();
+    });
 
     it('scan fetches tx_info batches in parallel while starting no more than 6 per second', async () => {
         // Invariant: a 1000-tx chunk is fetched with several tx_info requests in flight, never more than
@@ -2642,6 +2686,8 @@ describe('Scanner lambda unit tests', () => {
             const trackedPolicy = 'f0ff48bbb7bbe9d59a40f1ce90e9e9d0ff5002ec48f232b49ca0fb9a';
             const builtUtxo = buildUtxo({ id: 'new_tx#0', slot: 150, blockHash: 'demeter_block', assetName: 'new-handle' });
             const burnedHandle = { name: 'burned-handle', amount: 1 };
+            // Preprod needs the latest slot to select WatchTx. Match the stream tip below.
+            mockedHelpers.blockfrostApiCall.mockResolvedValueOnce({ ok: true, json: async () => ({ height: 5000, slot: 170, hash: 'demeter_tip' }) } as never);
             pipelineResponses.push([burnedHandle]);
             mockedHelpers.buildUTxOsFromKoiosTxs.mockReturnValue([builtUtxo] as never);
             mockedDemeter.isDemeterScannerEnabled.mockReturnValue(true);

@@ -10,6 +10,12 @@ The real shared `objectStoreConfig()` validates nonblank R2_ENDPOINT, R2_ACCESS_
 
 SNAPSHOT_BUCKET selects the R2 bucket; its existing api.handle.me bucket-name default is transport-independent. SNAPSHOT_BASE_URL must explicitly identify the R2 bucket public URL when reading/restoring/checking snapshot age. The reader and failure-age check share getSnapshotUrl; no AWS URL is synthesized. Existing gzip/deflate format, verification, snapshot admission fences, archive retention, key layout and worker schedules are unchanged.
 
+## Conditional publication
+
+The publisher validates the proposed image and reads the current body and quoted ETag together from the origin. It refuses an invalid current image, missing ETag, or non-advancing slot. Only an explicit NoSuchKey/404 permits conditional creation. It creates the timestamped archive with If-None-Match: * before replacing current with If-Match on the observed ETag (or If-None-Match: * on first creation). A failed condition stops the attempt. An ambiguous outcome is not replayed; an archive alone does not prove promotion. Readers retain the same fixed key. Invalid or forked state requires separate recovery, not an unconditional overwrite.
+
+Each snapshot SDK operation has one attempt. Its transport and the public snapshot read share provider wait state within the loaded module only, including the failure-age probe. Known holds use monotonic elapsed time and the longest applicable interval. For absolute waits, use the longer interval measured from a single canonical provider Date and the client clock. An unresolved absolute wait, a failed error-body read or JSON parse, or throttling without a usable wait blocks that instance even after shorter known hints expire. This is not cross-worker admission, an atomic Valkey/storage fence, or permission to clear a hold on restart. All writers must use the same conditional protocol; deployment requires verified origin semantics and coordination with existing shared admission.
+
 ## Tests
 
 - App startup rejects each missing/blank credential setting and the retired s3 selector before listening; removing real factory validation makes those tests fail.

@@ -10,24 +10,25 @@ const seconds = (value: unknown): number | undefined => {
     return Number.isFinite(n) && n >= 0 ? n * 1000 : undefined;
 };
 
-const retryAfter = (value: string | null, now: number): number | undefined => {
+type AbsoluteDelay = (at: number) => number | undefined;
+
+const retryAfter = (value: string | null, until: AbsoluteDelay): number | undefined => {
     if (value === null || value.trim() === '') return undefined;
     // A numeric lexeme is a duration, never a date (Date.parse('-2060') reads year 2060).
     if (Number.isFinite(Number(value))) return seconds(value);
-    const at = Date.parse(value);
-    return Number.isFinite(at) ? Math.max(0, at - now) : undefined;
+    return until(Date.parse(value));
 };
 
-const resetDelay = (value: string | null, now: number, relative: boolean): number | undefined => {
+const resetDelay = (value: string | null, until: AbsoluteDelay, relative: boolean): number | undefined => {
     if (value === null || value.trim() === '') return undefined;
     const numeric = Number(value);
     if (Number.isFinite(numeric)) {
         if (numeric < 0) return undefined;
         if (relative && numeric < 1_000_000_000) return numeric * 1000;
         const at = numeric >= 1_000_000_000_000 ? numeric : numeric * 1000;
-        return Math.max(0, at - now);
+        return until(at);
     }
-    return retryAfter(value, now);
+    return retryAfter(value, until);
 };
 
 const retryInfoDelay = (value: unknown): number | undefined => {
@@ -50,13 +51,15 @@ export const createProviderLimiter = () => {
         providerNotBefore = Math.max(providerNotBefore, now + wait);
         return wait;
     };
-    const observeHeaders = (headers: Headers, now = Date.now()): number | undefined => remember([
-        retryAfter(headers.get('retry-after'), now),
+    const observeHeaders = (headers: Headers, now = Date.now(),
+        until: AbsoluteDelay = (at) => Number.isFinite(at) ? Math.max(0, at - now) : undefined
+    ): number | undefined => remember([
+        retryAfter(headers.get('retry-after'), until),
         seconds(headers.get('x-ratelimit-reset-after')),
         seconds(headers.get('ratelimit-reset-after')),
-        resetDelay(headers.get('ratelimit-reset'), now, true),
+        resetDelay(headers.get('ratelimit-reset'), until, true),
         headers.get('x-ratelimit-remaining')?.trim() === '0'
-            ? resetDelay(headers.get('x-ratelimit-reset'), now, false) : undefined
+            ? resetDelay(headers.get('x-ratelimit-reset'), until, false) : undefined
     ], now);
     const observeBody = (body: unknown, now = Date.now()): number | undefined => {
         if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
@@ -84,6 +87,7 @@ export const createProviderLimiter = () => {
         }
     };
     return {
+        get notBefore() { return providerNotBefore; },
         observeHeaders,
         observeBody,
         wait: (delayMs: number, admission: KoiosAdmission = {}): Promise<void> => admit(Date.now() + delayMs, admission, () => undefined, false),
