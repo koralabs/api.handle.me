@@ -50,7 +50,7 @@ PARITY_BLOCK_COUNT=100 \
 npm run monitor:demeter-parity
 ```
 
-On Preview, the monitor reads the starting intersection and compatibility records from Demeter REST. It compares those records with the Demeter UTxO RPC stream for the same two Handle policies. This checks agreement between Demeter's two interfaces, not independent provider agreement. On Preprod and Mainnet, the comparison still uses hosted Blockfrost via `BLOCKFROST_API_KEY`.
+On each network, the monitor reads the starting intersection and compatibility records from Demeter REST and compares them with the Demeter UTxO RPC stream. This checks agreement between two interfaces, not independent providers. Hosted Blockfrost is not used.
 
 The monitor compares block identity, matching transaction set and order, input and reference-input references, output addresses, assets, datums, reference scripts, mint and burn quantities, and metadata. It is read-only and exits with status 2 on a parity mismatch. A window with no matching Handle transaction proves block coverage but not transaction-payload conversion. Verify `/mpt-root` separately to compare the scanner projection against the chain-published root.
 
