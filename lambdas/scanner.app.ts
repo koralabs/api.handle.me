@@ -511,9 +511,9 @@ const fetchBlockTxHashBatchWithRetry = async (hashBatch: string[], attempt = 0):
         const seen = new Set<string>();
         for (let offset = 0; ; offset += KOIOS_MAX_ROWS) {
             const response = await fetchKoios(offset ? `block_txs?offset=${offset}` : 'block_txs', 'POST', body, koiosAdmission());
-            // Only an array can establish the end after a full page. An overlap can hide a missing tx even when tx_count matches.
-            if (offset && !Array.isArray(response)) throw new IncompleteBlockTxPage(hashBatch[0], offset);
-            const page = (response ?? []) as { block_hash: string; tx_hash: string }[];
+            // Only an array can establish coverage, even on the first page. An overlap can hide a missing tx.
+            if (!Array.isArray(response)) throw new IncompleteBlockTxPage(hashBatch[0], offset);
+            const page = response as { block_hash: string; tx_hash: string }[];
             for (const { block_hash, tx_hash } of page) {
                 if (seen.has(tx_hash)) throw new IncompleteBlockTxPage(block_hash, offset);
                 seen.add(tx_hash);
