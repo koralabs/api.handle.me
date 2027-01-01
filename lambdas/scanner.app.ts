@@ -494,6 +494,12 @@ const getBatchedDatumInfo = async (txInfo: KoiosTxInfo[]) => {
 };
 
 
+class IncompleteBlockTxPage extends Error {
+    constructor(readonly blockHash: string, offset: number) {
+        super(`Incomplete block_txs page at offset ${offset} for ${blockHash}; refusing partial discovery`);
+    }
+}
+
 const fetchBlockTxHashBatchWithRetry = async (hashBatch: string[], attempt = 0): Promise<{ block_hash: string; tx_hash: string }[]> => {
     checkDeadline('block_txs_retry');
     const body = getBlockTxsBody(hashBatch);
@@ -502,12 +508,21 @@ const fetchBlockTxHashBatchWithRetry = async (hashBatch: string[], attempt = 0):
         // txs than that, so an unpaged request silently drops the tail and the coverage check below
         // pauses the scan at that block on every invocation (mainnet, 2026-10-11). Page until short.
         const rows: { block_hash: string; tx_hash: string }[] = [];
+        const seen = new Set<string>();
         for (let offset = 0; ; offset += KOIOS_MAX_ROWS) {
-            const page = ((await fetchKoios(offset ? `block_txs?offset=${offset}` : 'block_txs', 'POST', body, koiosAdmission())) ?? []) as { block_hash: string; tx_hash: string }[];
-            rows.push(...page.map((tx) => ({ block_hash: tx.block_hash, tx_hash: tx.tx_hash })));
+            const response = await fetchKoios(offset ? `block_txs?offset=${offset}` : 'block_txs', 'POST', body, koiosAdmission());
+            // Only an array can establish coverage, even on the first page. An overlap can hide a missing tx.
+            if (!Array.isArray(response)) throw new IncompleteBlockTxPage(hashBatch[0], offset);
+            const page = response as { block_hash: string; tx_hash: string }[];
+            for (const { block_hash, tx_hash } of page) {
+                if (seen.has(tx_hash)) throw new IncompleteBlockTxPage(block_hash, offset);
+                seen.add(tx_hash);
+                rows.push({ block_hash, tx_hash });
+            }
             if (page.length < KOIOS_MAX_ROWS) return rows;
         }
     } catch (error: any) {
+        if (error instanceof IncompleteBlockTxPage) throw error;
         const retriable = isRetriableKoiosError(error);
         Logger.local({
             message: `block_txs request failed. retriable=${retriable} attempt=${attempt + 1}/${KOIOS_BLOCK_TXS_MAX_RETRIES + 1} hashCount=${hashBatch.length} bodyLength=${body.length} firstHash=${hashBatch[0] ?? ''} lastHash=${hashBatch[hashBatch.length - 1] ?? ''} code=${error?.code ?? ''} causeCode=${error?.cause?.code ?? ''} error=${error?.message ?? error} cause=${error?.cause?.message ?? ''} curl="${getKoiosDebugCurl('block_txs', body)}"`,
@@ -581,7 +596,7 @@ const getBatchedTxHashesWithFallback = async (blockHashes: string[]): Promise<{ 
     try {
         return await getBatchedTxHashes(blockHashes);
     } catch (error: any) {
-        if (isRequestDeadlineError(error)) throw error;
+        if (isRequestDeadlineError(error) || error instanceof IncompleteBlockTxPage) throw error;
         checkDeadline('block_txs_fallback');
         Logger.log({
             message: `Koios block_txs failed, falling back to Blockfrost: ${error?.message ?? error}`,
@@ -1553,6 +1568,10 @@ const scan = async () => {
         store.trimScannedBlocksToRecent(3000);
 
     } catch (error: any) {
+        if (error instanceof IncompleteBlockTxPage) {
+            reportCoveragePause('scannerLambda.koiosBlockTxs.coverageIncompletePause', error.blockHash, error.message);
+            return false;
+        }
         if (isRequestDeadlineError(error)) {
             Logger.log({
                 message: `${error.message}. Pausing this invocation — next invocation will resume from last saved block.`,
