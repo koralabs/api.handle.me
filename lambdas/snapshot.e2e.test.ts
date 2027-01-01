@@ -12,10 +12,15 @@ const mintingDataHandleName = 'handle_root@handle_settings';
 
 jest.mock('@aws-sdk/client-s3', () => {
     const mockedS3Instance = {
-        send: jest.fn(() => Promise.resolve('success'))
+        config: { requestHandler: { handle: jest.fn() } },
+        send: jest.fn(async (command) => {
+            if (command.read) throw Object.assign(new Error('not found'), { name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } });
+            return {};
+        })
     };
     return {
         S3Client: jest.fn(() => mockedS3Instance),
+        GetObjectCommand: jest.fn((params) => ({ ...params, read: true })),
         PutObjectCommand: jest.fn((params) => params),
         ListObjectsV2Command: jest.fn((params) => params),
         DeleteObjectsCommand: jest.fn((params) => params)
@@ -23,10 +28,10 @@ jest.mock('@aws-sdk/client-s3', () => {
 });
 
 const buildMintedUTxO = (): UTxOWithTxInfo => ({
-    id: 'snapshot_tx#0',
-    tx_id: 'snapshot_tx',
+    id: `${'ab'.repeat(32)}#0`,
+    tx_id: 'ab'.repeat(32),
     index: 0,
-    blockHash: 'snapshot_block',
+    blockHash: 'cd'.repeat(32),
     blockNum: 99,
     slot: 100,
     address: 'addr_test1qzdzhdzf9ud8k2suzryvcdl78l3tfesnwp962vcuh99k8z834r3hjynmsy2cxpc04a6dkqxcsr29qfl7v9cmrd5mm89qfmc97q',
@@ -84,7 +89,7 @@ describe('Snapshot lambda e2e', () => {
         } as any);
         repo.setMetrics({
             currentSlot: 105,
-            currentBlockHash: 'snapshot_block',
+            currentBlockHash: 'cd'.repeat(32),
             utxoSchemaVersion: 7,
             lockLambdas: LockedLambdaReason.UNLOCKED
         });
@@ -105,17 +110,19 @@ describe('Snapshot lambda e2e', () => {
         const result = await lambda.handler({});
 
         expect(result).toEqual({ body: '', statusCode: 200 });
-        expect(sendSpy).toHaveBeenCalledTimes(3);
-        expect(sendSpy).toHaveBeenCalledWith(
+        expect(sendSpy).toHaveBeenCalledTimes(4);
+        expect(sendSpy).toHaveBeenNthCalledWith(3,
             expect.objectContaining({
                 Bucket: 'api.handle.me',
+                IfNoneMatch: '*',
                 Key: `${network}/utxo-snapshot/7/handles_utxos.gz`,
                 Body: expect.any(Object)
             })
         );
-        expect(sendSpy).toHaveBeenCalledWith(
+        expect(sendSpy).toHaveBeenNthCalledWith(2,
             expect.objectContaining({
                 Bucket: 'api.handle.me',
+                IfNoneMatch: '*',
                 Key: `${network}/utxo-snapshot/7/archive/handles_utxos-2026-04-06T12-00-00-000Z.gz`,
                 Body: expect.any(Object)
             })
@@ -126,7 +133,8 @@ describe('Snapshot lambda e2e', () => {
                 Prefix: `${network}/utxo-snapshot/7/archive/`
             })
         );
-        const uploadedBody = (sendSpy.mock.calls[0]?.[0] as { Body: Buffer }).Body;
+        const uploadedBody = (sendSpy.mock.calls[2]?.[0] as { Body: Buffer }).Body;
+        expect((sendSpy.mock.calls[1][0] as { Body: Buffer }).Body).toEqual(uploadedBody);
         const uploadedSnapshot = JSON.parse(inflateSync(uploadedBody).toString('utf8'));
         expect(uploadedSnapshot.verification).toEqual(expect.objectContaining({
             verifiedAgainstChain: true,
@@ -135,34 +143,28 @@ describe('Snapshot lambda e2e', () => {
             network
         }));
 
-        const storedUtxo = repo.getUTxO('snapshot_tx#0');
+        const storedUtxo = repo.getUTxO(`${'ab'.repeat(32)}#0`);
         expect(storedUtxo).not.toBeNull();
         expect(store.getValuesFromIndexedSet(IndexNames.MINT, 'papagoose')?.size).toBe(1);
         expect(repo.getMetrics().lockLambdas).toBe(LockedLambdaReason.UNLOCKED);
     });
 
-    it('publishes snapshot with verifiedAgainstChain=false when MPT roots mismatch', async () => {
+    it('warns and preserves the previous publication when MPT roots mismatch', async () => {
         const loggerSpy = jest.spyOn(Logger, 'log').mockImplementation(jest.fn());
         const sendSpy = jest.spyOn(mockedS3Instance, 'send');
-        const network = `${process.env.NETWORK ?? 'preview'}`.toLowerCase();
+        global.fetch = jest.fn(async () => new Response(null, { status: 404 }));
         store.setHashOnIndex(IndexNames.HANDLE, mintingDataHandleName, {
             name: mintingDataHandleName,
             datum: `d8799f5820${'00'.repeat(32)}ff`,
             has_datum: true
         } as any);
 
-        const result = await lambda.handler({});
-
-        expect(result).toEqual({ body: '', statusCode: 200 });
+        await expect(lambda.handler({})).rejects.toThrow('Invalid snapshot envelope');
         expect(loggerSpy).toHaveBeenCalledWith(expect.objectContaining({
             category: LogCategory.WARN,
             event: 'snapshotVerification.mptRootMismatch'
         }));
-        expect(sendSpy).toHaveBeenCalledTimes(3);
-        const uploadedBody = (sendSpy.mock.calls[0]?.[0] as { Body: Buffer }).Body;
-        const uploadedSnapshot = JSON.parse(inflateSync(uploadedBody).toString('utf8'));
-        expect(uploadedSnapshot.verification.verifiedAgainstChain).toBe(false);
-        expect(uploadedSnapshot.verification.network).toBe(network);
+        expect(sendSpy).not.toHaveBeenCalled();
         expect(repo.getMetrics().lockLambdas).toBe(LockedLambdaReason.UNLOCKED);
     });
 
@@ -197,7 +199,7 @@ describe('Snapshot lambda e2e', () => {
             const result = await pending;
 
             expect(result).toEqual({ body: '', statusCode: 200 });
-            expect(sendSpy).toHaveBeenCalledTimes(3);
+            expect(sendSpy).toHaveBeenCalledTimes(4);
         } finally {
             jest.useRealTimers();
         }
@@ -210,7 +212,7 @@ describe('Snapshot lambda e2e', () => {
         const result = await lambda.handler({});
 
         expect(result).toEqual({ body: '', statusCode: 200 });
-        expect(sendSpy).toHaveBeenCalledTimes(3);
+        expect(sendSpy).toHaveBeenCalledTimes(4);
     });
 
     it('deletes archived snapshots older than 5 days', async () => {
@@ -218,8 +220,9 @@ describe('Snapshot lambda e2e', () => {
         const network = `${process.env.NETWORK ?? 'preview'}`.toLowerCase();
 
         sendSpy
-            .mockResolvedValueOnce('latest-upload')
+            .mockRejectedValueOnce(Object.assign(new Error('not found'), { name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } }))
             .mockResolvedValueOnce('archive-upload')
+            .mockResolvedValueOnce('latest-upload')
             .mockResolvedValueOnce({
                 Contents: [
                     {
@@ -238,7 +241,7 @@ describe('Snapshot lambda e2e', () => {
         const result = await lambda.handler({});
 
         expect(result).toEqual({ body: '', statusCode: 200 });
-        expect(sendSpy).toHaveBeenNthCalledWith(4, {
+        expect(sendSpy).toHaveBeenNthCalledWith(5, {
             Bucket: 'api.handle.me',
             Delete: {
                 Objects: [

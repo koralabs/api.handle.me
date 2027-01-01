@@ -27,7 +27,11 @@ function fixture() {
         if (cmd === 'hgetall') return Object.entries(db.get(args[0]) ?? {}).map(([field, value]) => ({ field, value }));
         if (cmd === 'get') return db.get(args[0]) ?? null;
         if (cmd === 'scard') return db.get(args[0])?.size ?? 0;
-        if (cmd === 'snapshotClaim') return true; // Real atomic admission is exercised against Valkey in workers/snapshotTransactions.node-test.mjs.
+        if (cmd === 'snapshotClaim') {
+            // Real atomic admission is exercised against Valkey in workers/snapshotTransactions.node-test.mjs.
+            const { requireEmpty, dataRoots } = args[0];
+            return !requireEmpty || ![...db.keys()].some(key => dataRoots.some((root: string) => key === root || key.startsWith(`${root}:`)));
+        }
         if (cmd === 'snapshotRelease') return 1;
         if (cmd === 'scan') return ['0', [...db.keys()]];
         if (cmd === 'hset') { db.set(args[0], { ...db.get(args[0]), ...args[1] }); return 1; }
@@ -44,7 +48,7 @@ function fixture() {
     const bytes = deflateSync(JSON.stringify(snapshot()));
     const respond = (value: any = snapshot()) => {
         const compressed = deflateSync(JSON.stringify(value));
-        global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => compressed });
+        global.fetch = jest.fn().mockImplementation(async () => new Response(compressed));
     };
     respond();
     return { store, db, calls, handlers, bytes, respond, image: () => structuredClone([...db]) };
@@ -61,9 +65,9 @@ it.each(['schema', 'root', 'late-utxo', 'mint-data', 'decode', 'resume404', 'fre
     if (kind === 'late-utxo') value.utxos.push({ ...value.utxos[0], id: 'late', lovelace: -1 });
     if (kind === 'mint-data') value.mintingData.alpha = [{ txHash: 'bad', created_slot: 10 }];
     f.respond(value);
-    if (kind === 'decode') global.fetch = jest.fn().mockResolvedValue({ status: 200, arrayBuffer: async () => Buffer.from('bad gzip') });
+    if (kind === 'decode') global.fetch = jest.fn().mockImplementation(async () => new Response('bad gzip'));
     if (kind === 'resume404') f.db.set(progressKey, { mdIdx: '0', utxoIdx: '0', snapshotHash: value.hash });
-    if (kind.includes('404')) global.fetch = jest.fn().mockResolvedValue({ status: 404 });
+    if (kind.includes('404')) global.fetch = jest.fn().mockImplementation(async () => new Response(null, { status: 404 }));
     const before = f.image();
     await expect(f.store.tryPopulateFromS3UTxOs(f.handlers)).rejects.toThrow();
     expect(f.image()).toEqual(before);
@@ -92,18 +96,86 @@ it('preserves a changed original when admission refuses', async () => {
     expect(f.image()).toEqual(before);
 });
 
-// Invariant: only an absent original may initialize genesis; control keys are not data.
-// Requiring a snapshot for all404 breaks this supported empty boot edge case.
-it('initializes fresh404 genesis with no original data and preserves controls', async () => {
+// A missing boundary must not turn an empty cache into an unresumable original.
+// Without the pre-claim check Preprod persists { slot: 0, id: '' } and refuses the next 404.
+it('requires usable genesis on a fresh 404 and preserves controls', async () => {
     const f = fixture();
     f.db.delete(getApiMetricsKey());
     f.db.delete(getApiIndexKey(IndexNames.UTXO, 'original#0'));
-    global.fetch = jest.fn().mockResolvedValue({ status: 404 });
+    global.fetch = jest.fn().mockImplementation(async () => new Response(null, { status: 404 }));
+    if (NETWORK.toLowerCase() === 'preprod') {
+        const before = f.image();
+        await expect(f.store.tryPopulateFromS3UTxOs(f.handlers)).rejects.toThrow(/no usable genesis/i);
+        expect(f.image()).toEqual(before);
+        expect(f.calls).not.toContain('snapshotClaim');
+        expect(f.calls).not.toContain('scan');
+        f.respond();
+    }
     const result = await f.store.tryPopulateFromS3UTxOs(f.handlers);
+    if (NETWORK.toLowerCase() === 'preprod') expect(result).toEqual({ id: snapshot().hash, slot: 20 });
     expect(result.slot).toBeGreaterThan(0);
+    expect(result.id).toMatch(/^[a-f0-9]{64}$/i);
     expect(f.db.get(getApiMetricsKey())).toMatchObject({ currentSlot: String(result.slot), currentBlockHash: result.id });
     expect(f.db.get(getApiScannerLeaseKey())).toBe('scanner-original');
-    expect(f.calls).not.toContain('scan');
+    if (NETWORK.toLowerCase() !== 'preprod') expect(f.calls).not.toContain('scan');
+});
+
+// Legacy Preprod wrote zero/empty metrics. Refusal must leave them intact for a later verified retry.
+// Requiring empty metrics for a valid 200 would strand this restart indefinitely.
+it('recovers an already persisted legacy cursor only when a verified snapshot arrives', async () => {
+    const f = fixture();
+    f.db.delete(getApiIndexKey(IndexNames.UTXO, 'original#0'));
+    f.db.set(getApiMetricsKey(), { currentSlot: '0', currentBlockHash: '', utxoSchemaVersion: '1', indexSchemaVersion: '1' });
+    const before = f.image();
+    global.fetch = jest.fn(async () => new Response(null, { status: 404 }));
+    await expect(f.store.getStartingPoint(f.handlers)).rejects.toThrow('Snapshot unavailable (404)');
+    expect(f.image()).toEqual(before);
+    f.respond({ ...snapshot(), verification: { ...snapshot().verification, chainMptRootHash: '12'.repeat(32) } });
+    await expect(f.store.getStartingPoint(f.handlers)).rejects.toThrow();
+    expect(f.image()).toEqual(before);
+    expect(f.calls).not.toContain('snapshotClaim');
+    f.respond();
+    await expect(f.store.getStartingPoint(f.handlers)).resolves.toEqual({ slot: 20, id: snapshot().hash });
+    expect(f.db.get(getApiMetricsKey())).toMatchObject({ currentSlot: '20', currentBlockHash: snapshot().hash });
+    expect(f.db.get(getApiIndexKey(IndexNames.UTXO, 'test#0'))).toMatchObject({ lovelace: '100' });
+    expect(f.db.get(getApiScannerRecoveryKey())).toBe('recovery-original');
+    expect(f.db.get(getApiScannerLeaseKey())).toBe('scanner-original');
+    expect(f.db.has(progressKey)).toBe(false);
+});
+
+// An empty cursor is not proof of an empty data namespace. Dropping the worker's empty-data
+// check lets an unorderable snapshot silently replace surviving UTxOs.
+it('does not wipe surviving data behind a legacy zero cursor', async () => {
+    const f = fixture();
+    f.db.set(getApiMetricsKey(), { currentSlot: '0', currentBlockHash: '', utxoSchemaVersion: '1', indexSchemaVersion: '1' });
+    const before = f.image();
+    await expect(f.store.getStartingPoint(f.handlers)).rejects.toThrow(/original cache preserved/);
+    expect(f.image()).toEqual(before);
+    expect(f.calls).not.toContain('del');
+});
+
+// A verified file is not proof of forward progress. Without a cursor check a failed-resume
+// retry or a schema refresh replaces newer data with a stale or conflicting snapshot.
+it.each(['older', 'fork', 'zero', 'schema-refresh'])('refuses %s snapshot without touching the cached image', async kind => {
+    const f = fixture();
+    f.db.set(getApiMetricsKey(), { currentSlot: '20', currentBlockHash: 'ef'.repeat(32),
+        utxoSchemaVersion: kind === 'schema-refresh' ? '0' : '1', indexSchemaVersion: '1' });
+    if (kind === 'zero') f.db.set(getApiMetricsKey(), { currentSlot: '0', currentBlockHash: '', utxoSchemaVersion: '1' });
+    const before = f.image();
+    const slot = kind === 'zero' ? 0 : kind === 'fork' ? 20 : 19;
+    f.respond({ ...snapshot(), slot, utxos: kind === 'zero' ? [] : snapshot().utxos });
+    await expect(f.store.getStartingPoint(f.handlers, kind !== 'schema-refresh')).rejects.toThrow(/snapshot cursor/i);
+    expect(f.image()).toEqual(before);
+    expect(f.calls).not.toContain('snapshotClaim');
+});
+
+// A schema refresh may rebuild exactly the same block. Rejecting all equal slots would strand it.
+it('allows a verified schema refresh at the identical cursor', async () => {
+    const f = fixture();
+    f.db.set(getApiMetricsKey(), { currentSlot: '20', currentBlockHash: snapshot().hash, utxoSchemaVersion: '0' });
+    await expect(f.store.getStartingPoint(f.handlers)).resolves.toEqual({ slot: 20, id: snapshot().hash });
+    expect(f.db.get(getApiMetricsKey())).toMatchObject({ utxoSchemaVersion: '1', currentSlot: '20', currentBlockHash: snapshot().hash });
+    expect(f.db.get(getApiIndexKey(IndexNames.UTXO, 'test#0'))).toMatchObject({ lovelace: '100' });
 });
 
 // Invariant: observing another invocation's scanner token is not ownership.

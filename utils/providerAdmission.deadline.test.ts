@@ -2,13 +2,14 @@ import type * as Helpers from './helpers';
 
 const originalFetch = global.fetch;
 let helpers: typeof Helpers;
+const restPrefix = process.env.NETWORK?.toLowerCase() === 'preprod' ? '' : '/api/v0';
 const epoch = 1_000_000;
 const deadlineError = () => Object.assign(new Error('scanner work deadline'), { code: 'REQUEST_DEADLINE_EXCEEDED' });
 const admission = (deadline = epoch + 240_000) => ({ beforeStart: (earliest = Date.now()) => { if (earliest >= deadline) throw deadlineError(); } });
 const response = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers });
 
 beforeEach(() => {
-    jest.replaceProperty(process, 'env', { ...process.env, BLOCKFROST_API_KEY: 'fixture-key', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
+    jest.replaceProperty(process, 'env', { ...process.env, BLOCKFROST_API_KEY: 'fixture-key', DEMETER_BLOCKFROST_API_KEY: 'fixture-demeter', KOIOS_API_BEARER_TOKEN: 'fixture-token' });
     jest.useFakeTimers({ now: epoch });
     jest.isolateModules(() => { helpers = require('./helpers'); });
 });
@@ -126,7 +127,7 @@ it('rejects a future script-metadata pacing slot and preserves the budget signal
     const caught = helpers.fetchBlockfrostTxInfo('tx', admission(epoch + 250)).catch(error => error);
     await jest.advanceTimersByTimeAsync(1000);
     expect(await caught).toMatchObject({ code: 'REQUEST_DEADLINE_EXCEEDED' });
-    expect(paths).toEqual(['/api/v0/txs/tx', '/api/v0/txs/tx/utxos', '/api/v0/scripts/script/cbor']);
+    expect(paths).toEqual(['/txs/tx', '/txs/tx/utxos', '/scripts/script/cbor'].map(path => restPrefix + path));
 });
 
 // Invariant: mint metadata read failures halt instead of persisting empty successful data.
@@ -159,7 +160,8 @@ it('keeps a real CBOR 404 as absent without requesting or inventing language', a
     const pending = helpers.fetchBlockfrostTxInfo('tx');
     await jest.advanceTimersByTimeAsync(1000);
     expect((await pending).outputs[0].reference_script).toBeNull();
-    expect(paths.includes('/api/v0/scripts/script')).toBe(false);
+    expect(paths).toContain(`${restPrefix}/scripts/script/cbor`);
+    expect(paths).not.toContain(`${restPrefix}/scripts/script`);
 });
 
 // Invariant: cross-bundle budget signals are never confused with legitimate HTTP absence.

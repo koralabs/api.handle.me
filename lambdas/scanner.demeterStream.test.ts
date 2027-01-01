@@ -50,9 +50,11 @@ const setup = () => {
         { slot: 160, event: { action: { case: 'idle', value: { slot: TIP.slot, height: 52n, hash: hex(TIP.hash) } } } }
     ];
     const koios = { reads: [] as string[], answer: (_hash: string): Response => Response.json([]) };
+    const network = (process.env.NETWORK ?? 'preview').toLowerCase();
+    const txInfo = `https://${network === 'mainnet' ? 'api' : network}.koios.rest/api/v1/tx_info`;
     global.fetch = jest.fn(async (input: any, init?: RequestInit) => {
         const url = new URL(String(input));
-        if (url.hostname === 'preview.koios.rest' && url.pathname.endsWith('/tx_info')) {
+        if (url.href === txInfo) {
             const [txHash] = JSON.parse(String(init?.body))._tx_hashes;
             koios.reads.push(txHash);
             return koios.answer(txHash);

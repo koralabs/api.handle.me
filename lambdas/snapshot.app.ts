@@ -1,4 +1,4 @@
-import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { awaitForEach, IndexNames, LockedLambdaReason, LogCategory, Logger, MintingData, UTxOWithTxInfo } from '@koralabs/kora-labs-common';
 import { objectStoreConfig } from '@koralabs/kora-labs-common/aws';
 import fs from 'fs';
@@ -8,12 +8,30 @@ import { HandlesRepository } from '../repositories/handlesRepository';
 import { getHandlesStore } from '../stores/redis';
 import { extractApiIndexMember, getApiIndexScanPattern } from '../stores/redis/keys';
 import { buildSnapshotVerification } from '../utils/snapshotVerification';
-import { VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
+import { validateSnapshot, VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
 import { getSnapshotUrl } from '../config';
+import { admitSnapshotClient, assertSnapshotAdmission, fetchSnapshot } from '../utils/snapshotAdmission';
 
 const snapshotObjectStoreConfig = objectStoreConfig();
-export const createSnapshotObjectStoreClient = () => new S3Client(snapshotObjectStoreConfig);
+export const createSnapshotObjectStoreClient = () => admitSnapshotClient(new S3Client({ ...snapshotObjectStoreConfig, maxAttempts: 1 }));
 export { PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+
+// Compare the slot and ETag from one origin read. Never refresh a failed condition and replay a PUT.
+async function currentCondition(client: S3Client, key: string, schema: number, slot: number) {
+    let result;
+    try {
+        result = await client.send(new GetObjectCommand({ Bucket: SNAPSHOT_BUCKET, Key: key }));
+    } catch (error: any) {
+        if (error?.name === 'NoSuchKey' && error.$metadata?.httpStatusCode === 404) return { IfNoneMatch: '*' };
+        throw error;
+    }
+    if (!result.Body || !result.ETag || !/^"[^"\r\n]+"$/.test(result.ETag)) throw new Error('Missing current snapshot or strong ETag');
+    const bytes = await result.Body.transformToByteArray();
+    const previous: unknown = JSON.parse(zlib.inflateSync(bytes).toString('utf8'));
+    validateSnapshot(previous, schema);
+    if (previous.slot >= slot) throw new Error('Snapshot does not advance current slot');
+    return { IfMatch: result.ETag };
+}
 
 declare global {
     interface Console {
@@ -61,7 +79,7 @@ const waitForUnlockedLambdas = async (handlesRepo: HandlesRepository) => {
 const maybeNotifyStalePublishedSnapshot = async (network: string, utxoSchemaVersion: number, error: unknown) => {
     try {
         const url = getSnapshotUrl(network, utxoSchemaVersion);
-        const response = await fetch(url);
+        const response = await fetchSnapshot(url);
         if (response.status !== 200) return;
 
         const lastModified = response.headers?.get?.('last-modified');
@@ -252,7 +270,9 @@ export const handler = async (event: any) => {
         };
     }
 
-    handlesRepo.setMetrics({ lockLambdas: LOCK_REASON_SNAPSHOT, lockLambdasTimestamp: Date.now() });
+    assertSnapshotAdmission();
+    const started = Date.now();
+    handlesRepo.setMetrics({ lockLambdas: LOCK_REASON_SNAPSHOT, lockLambdasTimestamp: started });
     try {
         const network = `${process.env.NETWORK ?? 'preview'}`.toLowerCase();
         const { handleNames, ...fileJson } = await processSnapshot(network);
@@ -266,27 +286,26 @@ export const handler = async (event: any) => {
             const fileName = `${network}/utxo-snapshot/${utxoSchemaVersion}/handles_utxos.gz`;
             const s3Client = createSnapshotObjectStoreClient();
             const now = new Date(Date.now());
+            validateSnapshot(verifiedFileJson, utxoSchemaVersion);
+            const condition = await currentCondition(s3Client, fileName, utxoSchemaVersion, verifiedFileJson.slot);
 
             const compressedBody = zlib.deflateSync(JSON.stringify(verifiedFileJson));
-            const zippedSnapshots = [
-                { Key: fileName, Body: compressedBody },
-                { Key: getArchivedSnapshotKey(network, utxoSchemaVersion, now), Body: compressedBody }
-            ];
-
-            const s3Result = await Promise.all(
-                zippedSnapshots.map(({ Key, Body }) => {
-                    const params = {
-                        Bucket: SNAPSHOT_BUCKET,
-                        Key,
-                        Body
-                    };
-                    return s3Client.send(new PutObjectCommand(params));
-                })
-            );
+            const upload = { Bucket: SNAPSHOT_BUCKET, Body: compressedBody };
+            // Readers consume the fixed key. Never replace it before the archive PUT succeeds.
+            const archive = await s3Client.send(new PutObjectCommand({
+                ...upload,
+                Key: getArchivedSnapshotKey(network, utxoSchemaVersion, now),
+                IfNoneMatch: '*'
+            }));
+            const lock = handlesRepo.getMetrics();
+            if (lock.lockLambdas !== LOCK_REASON_SNAPSHOT || lock.lockLambdasTimestamp !== started || Date.now() - started >= 600_000) {
+                throw new Error('Snapshot lock expired or changed');
+            }
+            const current = await s3Client.send(new PutObjectCommand({ ...upload, Key: fileName, ...condition }));
 
             await pruneExpiredArchivedSnapshots(s3Client, network, utxoSchemaVersion, now.getTime());
 
-            Logger.local(`s3Result ${JSON.stringify(s3Result)}`);
+            Logger.local(`s3Result ${JSON.stringify([current, archive])}`);
 
             return {
                 statusCode: 200,
@@ -297,7 +316,10 @@ export const handler = async (event: any) => {
             throw error;
         };
     } finally {
-        handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        const lock = handlesRepo.getMetrics();
+        if (lock.lockLambdas === LOCK_REASON_SNAPSHOT && lock.lockLambdasTimestamp === started) {
+            handlesRepo.setMetrics({ lockLambdas: LockedLambdaReason.UNLOCKED });
+        }
     }
 };
 
