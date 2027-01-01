@@ -65,7 +65,7 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     return response;
 };
 
-export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResults = Infinity, admission?: KoiosAdmission): Promise<T[]> => {
+export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResults = Infinity, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<T[]> => {
     const maxCount = 100;
     const maxRetries = 5;
     let page = 1;
@@ -80,7 +80,7 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
             // scanner invisibly for ~24h — it kept reporting success while indexing nothing.
             let response: Awaited<ReturnType<typeof blockfrostApiCall>> | undefined;
             for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-                response = await blockfrostApiCall(`${endpointSegment}?order=asc&count=${maxCount}&page=${page}`, admission);
+                response = await readRest(`${endpointSegment}?order=asc&count=${maxCount}&page=${page}`, admission);
                 if (response.status === 404 || response.status < 300) break;
                 const retriable = response.status === 429 || response.status === 403 || response.status >= 500;
                 if (!retriable || attempt === maxRetries) {
@@ -119,8 +119,8 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
  * @param block Can be either block's hash or height
  * @returns 
  */
-export const fetchTxList = async (block: string) => {
-    const _tx_hashes = await fetchPaginatedResults(`blocks/${block}/txs`);
+export const fetchTxList = async (block: string, readRest = blockfrostApiCall) => {
+    const _tx_hashes = await fetchPaginatedResults(`blocks/${block}/txs`, Infinity, undefined, readRest);
 
     const txList: KoiosTxInfo[] = await fetchKoios(`tx_info`, 'POST', JSON.stringify({ _tx_hashes, ...defaultKoiosSettings }));
     return txList;
@@ -286,8 +286,8 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
 
 const BLOCKFROST_FALLBACK_MIN_INTERVAL_MS = 110; // ~9 RPS
 
-const blockfrostFallbackJson = async (endpointSegment: string, admission?: KoiosAdmission): Promise<any> => {
-    const response = await blockfrostApiCall(endpointSegment, {
+const blockfrostFallbackJson = async (endpointSegment: string, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<any> => {
+    const response = await readRest(endpointSegment, {
         ...admission, minIntervalMs: Math.max(BLOCKFROST_FALLBACK_MIN_INTERVAL_MS, admission?.minIntervalMs ?? 0)
     });
     if (!response.ok) {
@@ -298,18 +298,18 @@ const blockfrostFallbackJson = async (endpointSegment: string, admission?: Koios
     return response.json();
 };
 
-export const fetchBlockfrostTxHashes = async (blockHashes: string[], admission?: KoiosAdmission): Promise<{ block_hash: string; tx_hash: string }[]> => {
+export const fetchBlockfrostTxHashes = async (blockHashes: string[], admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<{ block_hash: string; tx_hash: string }[]> => {
     const rows: { block_hash: string; tx_hash: string }[] = [];
     for (const blockHash of blockHashes) {
-        const txHashes = await fetchPaginatedResults<string>(`blocks/${blockHash}/txs`, Infinity, admission);
+        const txHashes = await fetchPaginatedResults<string>(`blocks/${blockHash}/txs`, Infinity, admission, readRest);
         for (const tx_hash of txHashes) rows.push({ block_hash: blockHash, tx_hash });
     }
     return rows;
 };
 
-export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdmission): Promise<KoiosTxInfo> => {
-    const txData = await blockfrostFallbackJson(`txs/${txHash}`, admission);
-    const utxoData = await blockfrostFallbackJson(`txs/${txHash}/utxos`, admission);
+export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<KoiosTxInfo> => {
+    const txData = await blockfrostFallbackJson(`txs/${txHash}`, admission, readRest);
+    const utxoData = await blockfrostFallbackJson(`txs/${txHash}/utxos`, admission, readRest);
 
     // Compute minted/burned assets from input/output difference
     const assetTotals = new Map<string, bigint>();
@@ -386,7 +386,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
             // through Blockfrost's camelCase type raw.
             let scriptCbor: { cbor?: string };
             try {
-                scriptCbor = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}/cbor`, admission);
+                scriptCbor = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}/cbor`, admission, readRest);
             } catch (e: any) {
                 if (isRequestDeadlineError(e) || e?.status !== 404) throw e;
                 continue;
@@ -394,7 +394,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
             if (!scriptCbor?.cbor) continue;
             // Once bytes exist, even a metadata 404 is unknown language,
             // not evidence of script absence. Preserve the actual read error.
-            const scriptMeta = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}`, admission);
+            const scriptMeta = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}`, admission, readRest);
             if (typeof scriptMeta?.type !== 'string' || !scriptMeta.type.trim()) {
                 throw new Error(`Blockfrost script ${bfOutput.reference_script_hash}: missing language metadata`);
             }
@@ -415,7 +415,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
     const metadata: KoiosTxInfo['metadata'] = {};
     if (txData.asset_mint_or_burn_count > 0) {
         try {
-            const metadataArray = await blockfrostFallbackJson(`txs/${txHash}/metadata`, admission);
+            const metadataArray = await blockfrostFallbackJson(`txs/${txHash}/metadata`, admission, readRest);
             if (Array.isArray(metadataArray)) {
                 for (const entry of metadataArray) {
                     metadata[entry.label] = entry.json_metadata;

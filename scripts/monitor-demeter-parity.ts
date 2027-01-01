@@ -4,7 +4,9 @@ import { CardanoTxEvent, CardanoWatchClient } from '@utxorpc/sdk';
 import { HANDLE_POLICIES, Network, NETWORK } from '@koralabs/kora-labs-common';
 import { KoiosTxInfo } from '../interfaces/provider.interface';
 import { consumeCompleteDemeterBlocks, DemeterBlock, getDemeterConfig } from '../services/demeter/utxorpc.service';
-import { blockfrostApiCall, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo } from '../utils/helpers';
+import { requireDemeterRestConfig } from '../utils/demeterRestConfig';
+import { demeterRestApiCall, fetchBlockfrostTxHashes, fetchBlockfrostTxInfo } from '../utils/helpers';
+import type { KoiosAdmission } from '../utils/koiosRateLimit';
 
 interface BlockfrostBlock {
     hash: string;
@@ -24,8 +26,11 @@ if (!Number.isSafeInteger(blockCount) || blockCount < 1) throw new Error('PARITY
 if (endHeight !== undefined && (!Number.isSafeInteger(endHeight) || endHeight < 1)) throw new Error('PARITY_END_HEIGHT must be a positive integer');
 if (!policies.length) throw new Error(`No Handle policies configured for ${NETWORK}`);
 
+const rest = requireDemeterRestConfig(NETWORK);
+const readRest = (path: string, admission?: KoiosAdmission) => demeterRestApiCall(path, rest, admission);
+
 const fetchBlock = async (id: string | number): Promise<BlockfrostBlock> => {
-    const response = await blockfrostApiCall(`blocks/${id}`);
+    const response = await readRest(`blocks/${id}`);
     if (!response.ok) throw new Error(`Blockfrost blocks/${id}: ${response.status} ${response.statusText}`);
     return response.json() as Promise<BlockfrostBlock>;
 };
@@ -137,15 +142,15 @@ const main = async () => {
             continue;
         }
         const demeter = demeterBlock.transactions;
-        const txRows = await fetchBlockfrostTxHashes([block.hash]);
+        const txRows = await fetchBlockfrostTxHashes([block.hash], undefined, readRest);
         totalTransactions += txRows.length;
         const legacy: KoiosTxInfo[] = [];
         for (const row of txRows) {
-            const statusResponse = await blockfrostApiCall(`txs/${row.tx_hash}`);
+            const statusResponse = await readRest(`txs/${row.tx_hash}`);
             if (!statusResponse.ok) throw new Error(`Blockfrost txs/${row.tx_hash}: ${statusResponse.status} ${statusResponse.statusText}`);
             const status = await statusResponse.json() as { valid_contract?: boolean };
             if (status.valid_contract === false) continue;
-            const tx = await fetchBlockfrostTxInfo(row.tx_hash);
+            const tx = await fetchBlockfrostTxInfo(row.tx_hash, undefined, readRest);
             if (touchesHandlePolicy(tx)) legacy.push(tx);
         }
         matchingTransactions += legacy.length;
