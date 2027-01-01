@@ -7,8 +7,8 @@ import { checkNameLabel } from '@koralabs/kora-labs-common/utils/crypto';
 import { decodeCborToJson } from '@koralabs/kora-labs-common/utils/cbor';
 import { GHOST_HANDLES } from '../utils/snapshotVerification';
 import { SnapshotVerification, VerifiedHandleFileContent } from '../utils/verifiedSnapshot';
-import { blockfrostApiCall } from '../utils/helpers';
-import { getPreviewDemeterRestConfig } from '../utils/previewDemeterRestConfig';
+import { demeterRestApiCall } from '../utils/helpers';
+import { requireDemeterRestConfig } from '../utils/demeterRestConfig';
 
 // ---------- config ----------
 
@@ -16,20 +16,15 @@ const NETWORK = ((process.env.NETWORK || 'preview').toLowerCase()) as Network;
 
 const KOIOS_HIGH = (process.env.KOIOS_API_BEARER_TOKEN ?? '').replace(/^['"]|['"]$/g, '');
 const KOIOS_LOW = (process.env.KOIOS_API_BEARER_TOKEN_LOW ?? '').replace(/^['"]|['"]$/g, '');
-const preview = NETWORK === 'preview';
-const BF_HIGH = preview ? getPreviewDemeterRestConfig().apiKey : process.env.BLOCKFROST_API_KEY ?? '';
-const BF_LOW = preview ? '' : process.env.BLOCKFROST_API_KEY_LOW ?? '';
+const demeter = requireDemeterRestConfig(NETWORK);
 
 if (!KOIOS_HIGH) throw new Error('KOIOS_API_BEARER_TOKEN is required');
-if (!BF_HIGH) throw new Error('BLOCKFROST_API_KEY is required');
 
 const KOIOS_HIGH_RPS = Number(process.env.KOIOS_HIGH_RPS ?? 8);
 const KOIOS_LOW_RPS = Number(process.env.KOIOS_LOW_RPS ?? 3);
-const BF_HIGH_RPS = Number(process.env.BF_HIGH_RPS ?? 10);
-const BF_LOW_RPS = Number(process.env.BF_LOW_RPS ?? 10);
+const DEMETER_ASSET_RPS = 2;
 
 const KOIOS_BASE = `https://${NETWORK === 'mainnet' ? 'api' : NETWORK}.koios.rest/api/v1`;
-const BF_BASE = `https://cardano-${NETWORK}.blockfrost.io/api/v0`;
 
 const MINTING_DATA_HANDLE_NAME = 'handle_root@handle_settings';
 const MINTING_DATA_ASSET_HEX = `${AssetNameLabel.LBL_222}${Buffer.from(MINTING_DATA_HANDLE_NAME, 'utf8').toString('hex')}`;
@@ -93,14 +88,11 @@ const koiosFetch = async (path: string, init: { method?: string; body?: string; 
     });
 };
 
-const blockfrostFetch = async (path: string, token: string = BF_HIGH): Promise<any> => {
-    return withNetworkRetry(`blockfrost ${path}`, async () => {
-        const r = preview ? await blockfrostApiCall(path) : await fetch(`${BF_BASE}/${path}`, {
-            headers: { project_id: token },
-            signal: AbortSignal.timeout(30_000)
-        });
+const demeterFetch = async (path: string): Promise<any> => {
+    return withNetworkRetry(`Demeter REST ${path}`, async () => {
+        const r = await demeterRestApiCall(path, demeter);
         if (!r.ok) {
-            throw new Error(`blockfrost ${path} ${r.status}: ${(await r.text()).slice(0, 512)}`);
+            throw new Error(`Demeter REST ${path} ${r.status}: ${(await r.text()).slice(0, 512)}`);
         }
         return r.json();
     });
@@ -151,7 +143,7 @@ const fetchStartTips = async (): Promise<StartTips> => {
             method: 'POST',
             body: JSON.stringify({ _asset_list: [[activePolicy, MINTING_DATA_ASSET_HEX]], _extended: true })
         }) as Promise<any[]>,
-        blockfrostFetch('blocks/latest')
+        demeterFetch('blocks/latest')
     ]);
 
     const koiosTipEntry = Array.isArray(koiosTip) ? koiosTip[0] : koiosTip;
@@ -176,10 +168,10 @@ const fetchStartTips = async (): Promise<StartTips> => {
         // Blockfrost fallback: find the minting-data UTxO via /assets/{asset}/addresses
         // then read the tx's outputs and pull the inline_datum.
         const assetId = `${activePolicy}${MINTING_DATA_ASSET_HEX}`;
-        const holders = await blockfrostFetch(`assets/${assetId}/addresses?count=1`) as { address: string }[];
+        const holders = await demeterFetch(`assets/${assetId}/addresses?count=1`) as { address: string }[];
         const holder = holders?.[0];
         if (!holder?.address) throw new Error('minting-data holder not found on Blockfrost');
-        const utxos = await blockfrostFetch(`addresses/${encodeURIComponent(holder.address)}/utxos/${assetId}?count=1`) as any[];
+        const utxos = await demeterFetch(`addresses/${encodeURIComponent(holder.address)}/utxos/${assetId}?count=1`) as any[];
         const u = utxos?.[0];
         if (!u) throw new Error('minting-data UTxO not found on Blockfrost');
         const inlineDatum: string | undefined = u.inline_datum;
@@ -291,7 +283,7 @@ const fetchAssetHistoryOne = async (policy: string, assetNameHex: string): Promi
 interface Pool {
     name: string;
     kind: 'koios' | 'blockfrost';
-    token: string;
+    token?: string;
     rps: number;
     batchSize: number;
 }
@@ -352,8 +344,7 @@ const buildPools = (): Pool[] => {
     const pools: Pool[] = [];
     pools.push({ name: 'koios-high', kind: 'koios', token: KOIOS_HIGH, rps: KOIOS_HIGH_RPS, batchSize: KOIOS_ASSET_BATCH });
     if (KOIOS_LOW) pools.push({ name: 'koios-low', kind: 'koios', token: KOIOS_LOW, rps: KOIOS_LOW_RPS, batchSize: KOIOS_ASSET_BATCH });
-    pools.push({ name: 'bf-high', kind: 'blockfrost', token: BF_HIGH, rps: BF_HIGH_RPS, batchSize: BF_ASSET_BATCH });
-    if (BF_LOW) pools.push({ name: 'bf-low', kind: 'blockfrost', token: BF_LOW, rps: BF_LOW_RPS, batchSize: BF_ASSET_BATCH });
+    pools.push({ name: 'demeter', kind: 'blockfrost', rps: DEMETER_ASSET_RPS, batchSize: BF_ASSET_BATCH });
     return pools;
 };
 
@@ -471,17 +462,17 @@ const fetchUtxoBatchKoiosWithSplit = async (pool: Pool, batch: WorkItem[]): Prom
 // when a handle's UTxO carries a reference script we must fetch the bytes via
 // /scripts/{hash}/cbor so groupUtxosByOutput stores a complete `script` field
 // downstream. Without this, any handle assigned to the Blockfrost pool during
-// the 4-pool dispatch lands in the snapshot with script=null, and the api's
+// the Koios and Demeter pools lands in the snapshot with script=null, and the api's
 // /scripts index drops it (entries require handle.script.cbor). Concrete miss
 // observed on preview demimnt1/2 + demimntmpt1/2 — Koios's asset_utxos returns
 // reference_script.bytes for the same UTxO, so handles that happened to land
 // in the Koios pool got cbor while Blockfrost-pool handles didn't.
 const fetchUtxoBlockfrost = async (pool: Pool, work: WorkItem): Promise<UtxoRecord | null> => {
     const assetId = `${work.policy}${work.assetNameHex}`;
-    const holders = await blockfrostFetch(`assets/${assetId}/addresses?count=1`, pool.token) as { address: string; quantity: string }[];
+    const holders = await demeterFetch(`assets/${assetId}/addresses?count=1`) as { address: string; quantity: string }[];
     const holder = holders?.[0];
     if (!holder?.address) return null;
-    const utxos = await blockfrostFetch(`addresses/${encodeURIComponent(holder.address)}/utxos/${assetId}?count=1`, pool.token) as any[];
+    const utxos = await demeterFetch(`addresses/${encodeURIComponent(holder.address)}/utxos/${assetId}?count=1`) as any[];
     const u = utxos?.[0];
     if (!u) return null;
     let referenceScriptCbor: string | undefined;
@@ -495,8 +486,8 @@ const fetchUtxoBlockfrost = async (pool: Pool, work: WorkItem): Promise<UtxoReco
         // /scripts entries at addresses that don't exist on chain.
         try {
             const [cborResp, metaResp] = await Promise.all([
-                blockfrostFetch(`scripts/${u.reference_script_hash}/cbor`, pool.token) as Promise<{ cbor?: string }>,
-                (blockfrostFetch(`scripts/${u.reference_script_hash}`, pool.token) as Promise<{ type?: string }>).catch(() => ({} as { type?: string }))
+                demeterFetch(`scripts/${u.reference_script_hash}/cbor`) as Promise<{ cbor?: string }>,
+                (demeterFetch(`scripts/${u.reference_script_hash}`) as Promise<{ type?: string }>).catch(() => ({} as { type?: string }))
             ]);
             referenceScriptCbor = cborResp?.cbor;
             referenceScriptType = metaResp?.type;
@@ -1022,7 +1013,7 @@ const fmtMs = (ms: number) => `${(ms / 1000).toFixed(2)}s`;
     console.log('\nPhase 1: start tips + on-chain MPT root');
     const tips = await fetchStartTips();
     console.log(`  Koios tip slot:       ${tips.koiosTipSlot}`);
-    console.log(`  Blockfrost tip slot:  ${tips.blockfrostTipSlot}`);
+    console.log(`  Demeter REST tip slot:  ${tips.blockfrostTipSlot}`);
     console.log(`  T_start:              ${tips.tStart} (${tips.koiosTipSlot <= tips.blockfrostTipSlot ? 'koios' : 'blockfrost'})`);
     console.log(`  On-chain MPT root:    ${tips.chainRootHash} (via ${tips.chainRootProvider} @ slot ${tips.chainRootTipSlot})`);
     console.log(`  [elapsed ${fmtMs(Date.now() - t1)}]`);
@@ -1070,7 +1061,7 @@ const fmtMs = (ms: number) => `${(ms / 1000).toFixed(2)}s`;
 
     // Phase 4: per-handle UTxO fetch
     const t4 = Date.now();
-    console.log('\nPhase 4: per-handle UTxO fetch (4-pool dispatch)');
+    console.log('\nPhase 4: per-handle UTxO fetch (Koios and Demeter pools)');
     let work = workItemsFromAssets(assetsByPolicy);
     const maxItems = Number(process.env.PHASE4_MAX_ITEMS ?? 0);
     if (maxItems > 0 && work.length > maxItems) {
