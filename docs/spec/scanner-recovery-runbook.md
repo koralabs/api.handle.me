@@ -46,17 +46,16 @@ Run the bounded parity monitor during rollout and soak periods:
 NETWORK=preview \
 DEMETER_UTXORPC_ENDPOINT=... \
 DEMETER_UTXORPC_API_KEY=... \
-BLOCKFROST_API_KEY=... \
+DEMETER_BLOCKFROST_API_KEY=... \
 PARITY_CONFIRMATIONS=20 \
 PARITY_BLOCK_COUNT=100 \
 npm run monitor:demeter-parity
 ```
 
-The monitor starts from a Blockfrost-confirmed intersection, follows the same two Handle policies
-through Demeter, and compares every block identity, matching transaction set and order, input and
+The monitor starts from an intersection confirmed by Demeter’s Blockfrost-compatible REST API, follows the Handle policies through Demeter UTxORPC, and compares every block identity, matching transaction set and order, input and
 reference-input references, output addresses/assets/datums/reference scripts, mint and burn
 quantities, and metadata against the legacy Blockfrost scanner representation. It is read-only and
-exits with status 2 on a parity mismatch. A window with no matching Handle transaction proves block
+exits with status 2 on a parity mismatch. This compares two interfaces, not independent providers; hosted Blockfrost is not used. A window with no matching Handle transaction proves block
 coverage but not transaction-payload conversion; retain the report and continue monitoring until a
 matching transaction is observed. Verify `/mpt-root` separately to compare the scanner projection
 against the chain-published root.

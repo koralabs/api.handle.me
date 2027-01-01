@@ -11,8 +11,7 @@ import 'dotenv/config';
 import { isDeepStrictEqual } from 'node:util';
 import { HANDLE_POLICIES, Network, NETWORK } from '@koralabs/kora-labs-common';
 import { KoiosTxInfo } from '../interfaces/provider.interface';
-import { consumeCompleteDemeterBlocks, DemeterBlock, watchDemeterEvents } from '../services/demeter/utxorpc.service';
-import { getDemeterRestConfig } from '../utils/demeterRestConfig';
+import { consumeCompleteDemeterBlocks, DemeterBlock, isDemeterScannerEnabled, watchDemeterEvents } from '../services/demeter/utxorpc.service';
 import { blockfrostApiCall, buildUTxOsFromKoiosTxs, defaultKoiosSettings, fetchKoios } from '../utils/helpers';
 
 const number = (name: string, fallback: number) => Number(process.env[name] ?? fallback);
@@ -124,8 +123,8 @@ const datumsFor = async (txs: KoiosTxInfo[]) => {
 const only = (a: unknown[], b: unknown[]) => a.filter((x) => !b.some((y) => isDeepStrictEqual(x, y))).slice(0, 5);
 
 const main = async () => {
-    // Without the Demeter setting the REST helper would read hosted Blockfrost and prove nothing.
-    if (!getDemeterRestConfig()) throw new Error('Set NETWORK=MAINNET and SCANNER_CHAIN_SOURCE=demeter');
+    // This diagnostic still requires the Mainnet stream selection, independent of REST routing.
+    if (NETWORK.toLowerCase() !== 'mainnet' || !isDemeterScannerEnabled()) throw new Error('Set NETWORK=MAINNET and SCANNER_CHAIN_SOURCE=demeter');
 
     const picked: DemeterBlock[] = [];
     const listed = new Map<number, Point & { tx_count: number }>();

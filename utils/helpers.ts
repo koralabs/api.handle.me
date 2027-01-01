@@ -3,7 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
-import { getDemeterRestConfig } from './demeterRestConfig';
+import { getDemeterRestConfig, requireDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -35,8 +35,7 @@ const blockfrost = createProviderLimiter();
 const DEMETER_MIN_INTERVAL_MS = 500;
 let demeterRestObserved = false;
 
-export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
-    const demeter = getDemeterRestConfig();
+const chainRestApiCall = async (endpointSegment: string, demeter: ReturnType<typeof requireDemeterRestConfig> | undefined, admission?: KoiosAdmission, observeRuntime = false): Promise<Response> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (demeter) headers['dmtr-api-key'] = demeter.apiKey;
     else headers.project_id = process.env.BLOCKFROST_API_KEY ?? '';
@@ -45,7 +44,7 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     const paced = demeter ? { ...admission, minIntervalMs: Math.max(DEMETER_MIN_INTERVAL_MS, admission?.minIntervalMs ?? 0) } : admission;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), paced);
-    if (demeter && response.ok && !demeterRestObserved) {
+    if (observeRuntime && demeter && response.ok && !demeterRestObserved) {
         demeterRestObserved = true;
         Logger.log({ message: 'Mainnet chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'mainnetDemeterRest.observed' });
     }
@@ -60,7 +59,13 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     return response;
 };
 
-export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResults = Infinity, admission?: KoiosAdmission): Promise<T[]> => {
+export const demeterRestApiCall = (endpointSegment: string, config: ReturnType<typeof requireDemeterRestConfig>, admission?: KoiosAdmission) =>
+    chainRestApiCall(endpointSegment, config, admission);
+
+export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> =>
+    chainRestApiCall(endpointSegment, getDemeterRestConfig(), admission, true);
+
+export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResults = Infinity, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<T[]> => {
     const maxCount = 100;
     const maxRetries = 5;
     let page = 1;
@@ -75,7 +80,7 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
             // scanner invisibly for ~24h — it kept reporting success while indexing nothing.
             let response: Awaited<ReturnType<typeof blockfrostApiCall>> | undefined;
             for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-                response = await blockfrostApiCall(`${endpointSegment}?order=asc&count=${maxCount}&page=${page}`, admission);
+                response = await readRest(`${endpointSegment}?order=asc&count=${maxCount}&page=${page}`, admission);
                 if (response.status === 404 || response.status < 300) break;
                 const retriable = response.status === 429 || response.status === 403 || response.status >= 500;
                 if (!retriable || attempt === maxRetries) {
@@ -109,8 +114,8 @@ export const fetchPaginatedResults = async <T>(endpointSegment: string, maxResul
  * @param block Can be either block's hash or height
  * @returns 
  */
-export const fetchTxList = async (block: string) => {
-    const _tx_hashes = await fetchPaginatedResults(`blocks/${block}/txs`);
+export const fetchTxList = async (block: string, readRest = blockfrostApiCall) => {
+    const _tx_hashes = await fetchPaginatedResults(`blocks/${block}/txs`, Infinity, undefined, readRest);
 
     const txList: KoiosTxInfo[] = await fetchKoios(`tx_info`, 'POST', JSON.stringify({ _tx_hashes, ...defaultKoiosSettings }));
     return txList;
@@ -280,8 +285,8 @@ export const buildUTxOsFromKoiosTxs = (transactions: KoiosTxInfo[], datumByHash 
 
 const BLOCKFROST_FALLBACK_MIN_INTERVAL_MS = 110; // ~9 RPS
 
-const blockfrostFallbackJson = async (endpointSegment: string, admission?: KoiosAdmission): Promise<any> => {
-    const response = await blockfrostApiCall(endpointSegment, {
+const blockfrostFallbackJson = async (endpointSegment: string, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<any> => {
+    const response = await readRest(endpointSegment, {
         ...admission, minIntervalMs: Math.max(BLOCKFROST_FALLBACK_MIN_INTERVAL_MS, admission?.minIntervalMs ?? 0)
     });
     if (!response.ok) {
@@ -292,18 +297,18 @@ const blockfrostFallbackJson = async (endpointSegment: string, admission?: Koios
     return response.json();
 };
 
-export const fetchBlockfrostTxHashes = async (blockHashes: string[], admission?: KoiosAdmission): Promise<{ block_hash: string; tx_hash: string }[]> => {
+export const fetchBlockfrostTxHashes = async (blockHashes: string[], admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<{ block_hash: string; tx_hash: string }[]> => {
     const rows: { block_hash: string; tx_hash: string }[] = [];
     for (const blockHash of blockHashes) {
-        const txHashes = await fetchPaginatedResults<string>(`blocks/${blockHash}/txs`, Infinity, admission);
+        const txHashes = await fetchPaginatedResults<string>(`blocks/${blockHash}/txs`, Infinity, admission, readRest);
         for (const tx_hash of txHashes) rows.push({ block_hash: blockHash, tx_hash });
     }
     return rows;
 };
 
-export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdmission): Promise<KoiosTxInfo> => {
-    const txData = await blockfrostFallbackJson(`txs/${txHash}`, admission);
-    const utxoData = await blockfrostFallbackJson(`txs/${txHash}/utxos`, admission);
+export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdmission, readRest = blockfrostApiCall): Promise<KoiosTxInfo> => {
+    const txData = await blockfrostFallbackJson(`txs/${txHash}`, admission, readRest);
+    const utxoData = await blockfrostFallbackJson(`txs/${txHash}/utxos`, admission, readRest);
 
     // Compute minted/burned assets from input/output difference
     const assetTotals = new Map<string, bigint>();
@@ -380,7 +385,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
             // through Blockfrost's camelCase type raw.
             let scriptCbor: { cbor?: string };
             try {
-                scriptCbor = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}/cbor`, admission);
+                scriptCbor = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}/cbor`, admission, readRest);
             } catch (e: any) {
                 if (isRequestDeadlineError(e) || e?.status !== 404) throw e;
                 continue;
@@ -388,7 +393,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
             if (!scriptCbor?.cbor) continue;
             // Once bytes exist, even a metadata 404 is unknown language,
             // not evidence of script absence. Preserve the actual read error.
-            const scriptMeta = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}`, admission);
+            const scriptMeta = await blockfrostFallbackJson(`scripts/${bfOutput.reference_script_hash}`, admission, readRest);
             if (typeof scriptMeta?.type !== 'string' || !scriptMeta.type.trim()) {
                 throw new Error(`Blockfrost script ${bfOutput.reference_script_hash}: missing language metadata`);
             }
@@ -409,7 +414,7 @@ export const fetchBlockfrostTxInfo = async (txHash: string, admission?: KoiosAdm
     let metadata: KoiosTxInfo['metadata'] = {};
     if (txData.asset_mint_or_burn_count > 0) {
         try {
-            const metadataArray = await blockfrostFallbackJson(`txs/${txHash}/metadata`, admission);
+            const metadataArray = await blockfrostFallbackJson(`txs/${txHash}/metadata`, admission, readRest);
             if (Array.isArray(metadataArray)) {
                 for (const entry of metadataArray) {
                     metadata[entry.label] = entry.json_metadata;
