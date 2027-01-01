@@ -12,8 +12,5 @@ export const requireDemeterRestConfig = (network: string) => {
     return { baseUrl: `https://cardano-${normalized}.blockfrost-m1.dmtr.host`, apiKey };
 };
 
-// Mainnet runtime selection is unchanged: only the existing Demeter scanner setting selects this REST port.
-export const getDemeterRestConfig = () => {
-    if (NETWORK.toLowerCase() !== 'mainnet' || process.env.SCANNER_CHAIN_SOURCE?.trim().toLowerCase() !== 'demeter') return undefined;
-    return requireDemeterRestConfig('mainnet');
-};
+// REST reads on Mainnet require Demeter, independent of the scanner's stream selection.
+export const getDemeterRestConfig = () => NETWORK.toLowerCase() === 'mainnet' ? requireDemeterRestConfig('mainnet') : undefined;
