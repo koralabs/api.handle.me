@@ -14,26 +14,35 @@ const DATUM_SCRIPTS: Partial<Record<string, string[]>> = {
     ]
 };
 
-export type CustodyUTxO = UTxOWithTxInfo & { unverified_datum?: boolean };
+// The SubHandle settings scripts, for a root's (LBL_001) settings datum.
+const SETTINGS_SCRIPTS: typeof DATUM_SCRIPTS = {
+    mainnet: ['020c5d23c38087ae006e01926cba57ff0022287f9e6fafeb891b77a0', '52c6af0c9b744b4eecce838538a52ceb155038b3de68e2bb2fa8fc37']
+};
 
-export const isDatumToken = (assetName: string) => assetName.startsWith(AssetNameLabel.LBL_000) || assetName.startsWith(AssetNameLabel.LBL_100);
+/** `left_custody`: this output took a datum token from an approved holding to an unapproved one. */
+export type CustodyUTxO = UTxOWithTxInfo & { unverified_datum?: boolean; left_custody?: boolean };
+
+export const isDatumToken = (assetName: string) => assetName.startsWith(AssetNameLabel.LBL_000) || assetName.startsWith(AssetNameLabel.LBL_100) || assetName.startsWith(AssetNameLabel.LBL_001);
 
 export const datumAssets = (utxo: CustodyUTxO) => (utxo.handles ?? []).flatMap(([policy, names]) => names.filter(isDatumToken).map((name) => ({ policy, name, asset: `${policy}.${name}` })));
 
-const atApprovedScript = (address: string) => {
-    const scripts = DATUM_SCRIPTS[NETWORK.toLowerCase()];
+const atApprovedScript = (address: string, assetName: string) => {
+    const lists = assetName.startsWith(AssetNameLabel.LBL_001) ? SETTINGS_SCRIPTS : DATUM_SCRIPTS;
+    const scripts = lists[NETWORK.toLowerCase()];
     if (!scripts) return true;
     const hex = decodeAddress(address);
     // Address header types 1, 3, 5 and 7 pay to a script.
     return !!hex && '1357'.includes(hex[0]) && scripts.includes(hex.slice(2, 58));
 };
 
-export const isDatumSource = (utxo: CustodyUTxO) => !utxo.unverified_datum && atApprovedScript(utxo.address);
+export const isDatumSource = (utxo: CustodyUTxO) => !utxo.unverified_datum && datumAssets(utxo).every(({ name }) => atApprovedScript(utxo.address, name));
 
 // A token arriving from an unverified holding stays unverified, even at an approved script: anyone can send to a script.
 export const markUnverifiedDatums = (outputs: CustodyUTxO[], holdings: CustodyUTxO[]) => {
     const unverified = new Set(holdings.filter((holding) => !isDatumSource(holding)).flatMap((holding) => datumAssets(holding).map(({ asset }) => asset)));
+    const verified = new Set(holdings.filter(isDatumSource).flatMap((holding) => datumAssets(holding).map(({ asset }) => asset)));
     for (const output of outputs) {
+        if (datumAssets(output).some(({ name, asset }) => verified.has(asset) && !atApprovedScript(output.address, name))) output.left_custody = true;
         if (datumAssets(output).some(({ asset }) => unverified.has(asset))) output.unverified_datum = true;
     }
 };

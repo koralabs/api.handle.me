@@ -274,4 +274,41 @@ describe('datum custody', () => {
         expect(repo.getHandle(virtualName)).toBeNull();
         expect(repo.getUTxO(mint.id(0)) ?? null).toBeNull();
     });
+
+    describe('root SubHandle settings (001)', () => {
+        const root = 'beta';
+        const settingsAsset = hexOf(AssetNameLabel.LBL_001, root);
+        const settingsScript = at('71', '020c5d23c38087ae006e01926cba57ff0022287f9e6fafeb891b77a0');
+        const settingsDatum = (pay: string) => encodeJsonToDatum([
+            [1, 1, [[1, 5000000]], {}, 1], [1, 1, [[1, 2000000]], {}, 1], 0, 0, 0, 'https://handle.me/$/tou', 0, `0x${adaHex(pay)}`
+        ]);
+        const paidTo = () => repo.getHandle(root)!.subhandle_settings?.payment_address;
+        const moveSettings = (from: string, address: string, withDatum?: string) => tx([from], [{ address, asset: settingsAsset, datum: withDatum }]);
+        const deposit = async () => {
+            const first = tx([], [{ address: settingsScript, asset: settingsAsset, datum: await settingsDatum('11') }], [settingsAsset]);
+            apply(first);
+            expect(paidTo()).toContain('11'.repeat(28));
+            return first;
+        };
+
+        it('applies an owner update at the settings script', async () => {
+            const first = await deposit();
+            apply(moveSettings(first.id(0), settingsScript, await settingsDatum('33')));
+            expect(paidTo()).toContain('33'.repeat(28));
+            expect(alerts).toEqual([]);
+        });
+
+        it('keeps the payment address after the token is taken, re-datumed and sent back', async () => {
+            const first = await deposit();
+            const taken = moveSettings(first.id(0), otherKey);
+            apply(taken);
+            const shuffled = moveSettings(taken.id(0), ownerKey, await settingsDatum('ee'));
+            apply(shuffled);
+            apply(moveSettings(shuffled.id(0), settingsScript, await settingsDatum('ee')));
+            expect(paidTo()).toContain('11'.repeat(28));
+            expect(alerts).toEqual([expect.stringContaining('left the approved scripts')]);
+            expect(served(refName)).toEqual(original.ref);
+            expect(repo.getHandle(root)).not.toEqual(expect.objectContaining({ unverified_datum: true }));
+        });
+    });
 });

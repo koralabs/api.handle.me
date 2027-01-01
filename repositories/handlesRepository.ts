@@ -1089,7 +1089,8 @@ export class HandlesRepository {
                         : false 
                     : mintedAssetNames.includes(handle.hex)
 
-                if (isDatumToken(assetName)) {
+                // Settings (001) are only skipped, below: they never mark the root handle's own datum as unverified.
+                if (isDatumToken(assetName) && assetDetails.assetLabel !== AssetNameLabel.LBL_001) {
                     if (!isDatumSource(utxo as CustodyUTxO)) {
                         this.holdDatum(utxo, assetDetails.assetLabel!, handle as HeldHandle, existingHandle as HeldHandle | undefined, handles, holders);
                         continue;
@@ -1160,9 +1161,15 @@ export class HandlesRepository {
                                 // return;
                             }
 
-                            if (!utxo.datum) {
-                                // INFO: the holder controls this token's datum, so none is valid chain state, not a fault.
-                                Logger.log({ message: `No datum for SubHandle token ${handle.name}`, category: LogCategory.INFO, event: 'processScannedHandleInfo.subHandle.noDatum'});
+                            // Whoever holds the 001 token can attach any datum, including their own payment address.
+                            const verified = isDatumSource(utxo as CustodyUTxO);
+                            if (!verified || !utxo.datum) {
+                                if (verified) {
+                                    Logger.log({ message: `No datum for SubHandle token ${handle.name}`, category: LogCategory.INFO, event: 'processScannedHandleInfo.subHandle.noDatum'});
+                                } else if ((utxo as CustodyUTxO).left_custody && !(this.store as { isRebuilding?: () => boolean }).isRebuilding?.()) {
+                                    // Once, as the token leaves custody, not on every later move.
+                                    Logger.log({ message: `SubHandle settings token for ${handle.name} left the approved scripts (${utxo.id}). Serving the last verified settings.`, category: LogCategory.ERROR, event: 'handle.unverifiedDatum' });
+                                }
                                 // No settings datum to parse, but the registry must still record this 001
                                 // token's PRESENCE — the registry value tracks CIP-67 label prefixes, not
                                 // datum validity. `break` out of the switch (NOT `continue`) so the
