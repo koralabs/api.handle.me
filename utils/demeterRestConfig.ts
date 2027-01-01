@@ -1,10 +1,16 @@
 import { NETWORK } from '@koralabs/kora-labs-common';
 
-// Preprod reads the Blockfrost-compatible REST API from Demeter; hosted Blockfrost Preprod ends 2026-12-30.
-// A missing key throws before a request is built, so nothing can fall back to the hosted API.
-export const getDemeterRestConfig = () => {
-    if (NETWORK.toLowerCase() !== 'preprod') return undefined;
+// Operator scripts select their own network explicitly and never fall back to hosted Blockfrost.
+export const requireDemeterRestConfig = (network: string) => {
+    const normalized = network.toLowerCase();
+    if (normalized !== 'preview' && normalized !== 'preprod' && normalized !== 'mainnet') {
+        throw new Error(`Unsupported Demeter REST network: ${network}`);
+    }
     const apiKey = process.env.DEMETER_BLOCKFROST_API_KEY?.trim();
-    if (!apiKey) throw new Error('DEMETER_BLOCKFROST_API_KEY is required for Preprod');
-    return { baseUrl: 'https://cardano-preprod.blockfrost-m1.dmtr.host', apiKey };
+    const label = { preview: 'Preview', preprod: 'Preprod', mainnet: 'Mainnet' }[normalized];
+    if (!apiKey) throw new Error(`DEMETER_BLOCKFROST_API_KEY is required for ${label}`);
+    return { baseUrl: `https://cardano-${normalized}.blockfrost-m1.dmtr.host`, apiKey };
 };
+
+// Preprod runtime reads fail closed; other networks keep their configured runtime transport.
+export const getDemeterRestConfig = () => NETWORK.toLowerCase() === 'preprod' ? requireDemeterRestConfig('preprod') : undefined;

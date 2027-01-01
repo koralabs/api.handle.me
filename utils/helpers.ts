@@ -3,7 +3,7 @@ import { KoiosAsset, KoiosOutput, KoiosTxInfo } from '../interfaces/provider.int
 import { getHandleNameFromAssetName } from '../services/ogmios/utils';
 import { createProviderLimiter, KoiosAdmission, observeKoiosBody, requestKoios } from './koiosRateLimit';
 import { isRequestDeadlineError } from './requestDeadline';
-import { getDemeterRestConfig } from './demeterRestConfig';
+import { getDemeterRestConfig, requireDemeterRestConfig } from './demeterRestConfig';
 
 export const defaultKoiosSettings = { _inputs: true, _withdrawals: false, _certs: false, _governance: false, _scripts: true, _bytecode: true, _metadata: true, _assets: true };
 
@@ -32,8 +32,7 @@ const BLOCKFROST_REQUEST_TIMEOUT_MS = 20_000;
 const blockfrost = createProviderLimiter();
 let demeterRestObserved = false;
 
-export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
-    const demeter = getDemeterRestConfig();
+const chainRestApiCall = async (endpointSegment: string, demeter: ReturnType<typeof requireDemeterRestConfig> | undefined, admission?: KoiosAdmission): Promise<Response> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (demeter) headers['dmtr-api-key'] = demeter.apiKey;
     else headers.project_id = process.env.BLOCKFROST_API_KEY ?? '';
@@ -42,10 +41,6 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     const url = `${baseUrl}/${endpointSegment}`;
     // An implicit redirect would dispatch outside admission and hide its wait.
     const { response } = await blockfrost.request(() => fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(BLOCKFROST_REQUEST_TIMEOUT_MS) }), admission);
-    if (demeter && response.ok && !demeterRestObserved) {
-        demeterRestObserved = true;
-        Logger.log({ message: 'Preprod chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'preprodDemeterRest.observed' });
-    }
     // Observe body hints without consuming the Response returned to callers.
     // Header registration already ran directly on the fetch promise.
     try {
@@ -53,6 +48,19 @@ export const blockfrostApiCall = async (endpointSegment: string, admission?: Koi
     } catch (error) {
         if (isRequestDeadlineError(error)) throw error;
         // Non-JSON or unreadable bodies remain the original caller's response.
+    }
+    return response;
+};
+
+export const demeterRestApiCall = (endpointSegment: string, config: ReturnType<typeof requireDemeterRestConfig>, admission?: KoiosAdmission) =>
+    chainRestApiCall(endpointSegment, config, { ...admission, minIntervalMs: Math.max(500, admission?.minIntervalMs ?? 0) });
+
+export const blockfrostApiCall = async (endpointSegment: string, admission?: KoiosAdmission): Promise<Response> => {
+    const demeter = getDemeterRestConfig();
+    const response = await chainRestApiCall(endpointSegment, demeter, admission);
+    if (demeter && response.ok && !demeterRestObserved) {
+        demeterRestObserved = true;
+        Logger.log({ message: 'Preprod chain REST request succeeded via Demeter', category: LogCategory.INFO, event: 'preprodDemeterRest.observed' });
     }
     return response;
 };
