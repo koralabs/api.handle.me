@@ -16,7 +16,7 @@ const DATUM_SCRIPTS: Partial<Record<string, string[]>> = {
 
 // The SubHandle settings scripts, for a root's (LBL_001) settings datum.
 const SETTINGS_SCRIPTS: typeof DATUM_SCRIPTS = {
-    mainnet: ['020c5d23c38087ae006e01926cba57ff0022287f9e6fafeb891b77a0', '52c6af0c9b744b4eecce838538a52ceb155038b3de68e2bb2fa8fc37']
+    mainnet: ['8783d8f1f436f97da2a229b4f9cf01163802ed88d8855ef978d2ad55', '020c5d23c38087ae006e01926cba57ff0022287f9e6fafeb891b77a0', '52c6af0c9b744b4eecce838538a52ceb155038b3de68e2bb2fa8fc37']
 };
 
 /** `left_custody`: this output took a datum token from an approved holding to an unapproved one. */
