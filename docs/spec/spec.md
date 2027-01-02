@@ -113,7 +113,7 @@ For external product context and Catalyst milestones, see `docs/product/ecosyste
 - `GET /mpt-root` compares the API's computed Merkle Patricia Trie root hash against the on-chain root from the `handle_root@handle_settings` datum; returns `verified: true` when they match
 - `POST /datum` CBOR/JSON encode/decode utility
 - `GET /policies` normalized handle policy settings derived from `handle_policies`
-- `GET /scripts` network script catalog
+- `GET /scripts` network script catalog. `unoptimizedCbor` comes from the public `koralabs/contract-debug-files` repo (the contract repos are private).
   - lists every `<slug><ordinal>@handlecontract` subhandle that has inline script CBOR — no curated family allow-list
   - response keys are validator-hash-derived script addresses; `refScriptAddress` points to the handle-held reference script UTxO address
   - response `type` is the family slug (the slug minus its trailing digits): `pers1@handlecontract` → `pers`, `persprx1@handlecontract` → `persprx`
