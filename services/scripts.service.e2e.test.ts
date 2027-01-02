@@ -194,7 +194,7 @@ describe('scripts service e2e', () => {
         expect(byHandle['pers2@handlecontract']).toBe('deadbeef');
         expect(byHandle['demimnt3@handlecontract']).toBeUndefined();
         const urls = fetchMock.mock.calls.map(c => c[0]);
-        expect(urls).toContain('https://raw.githubusercontent.com/koralabs/handles-personalization/master/deploy/preview/pers.unoptimized.cbor');
+        expect(urls).toContain('https://raw.githubusercontent.com/koralabs/contract-debug-files/master/handles-personalization/deploy/preview/pers.unoptimized.cbor');
         expect(urls.filter(u => `${u}`.includes('/pers.unoptimized')).length).toBe(1);
     });
 });
