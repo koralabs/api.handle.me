@@ -298,6 +298,13 @@ describe('datum custody', () => {
             expect(alerts).toEqual([]);
         });
 
+        it('applies settings migrated to the replacement settings script', async () => {
+            const first = await deposit();
+            apply(moveSettings(first.id(0), at('71', '8783d8f1f436f97da2a229b4f9cf01163802ed88d8855ef978d2ad55'), await settingsDatum('44')));
+            expect(paidTo()).toContain('44'.repeat(28));
+            expect(alerts).toEqual([]);
+        });
+
         it('keeps the payment address after the token is taken, re-datumed and sent back', async () => {
             const first = await deposit();
             const taken = moveSettings(first.id(0), otherKey);
