@@ -7,7 +7,8 @@ const SCRIPT_ROOT_HANDLE = 'handlecontract';
 const HANDLE_SUFFIX = `@${SCRIPT_ROOT_HANDLE}`;
 const MAX_SCRIPT_RESULTS = '50000';
 const DEFAULT_NETWORK = 'preview';
-const GITHUB_RAW_BASE_URL = 'https://raw.githubusercontent.com/koralabs';
+// The contract repos are private; their compiled debug builds are published here (see that repo's README).
+const GITHUB_RAW_BASE_URL = 'https://raw.githubusercontent.com/koralabs/contract-debug-files/master';
 
 // Per-family GitHub repo for unoptimized CBOR lookup. NOT an allowlist —
 // /scripts catalogs every `*@handlecontract` subhandle with inline CBOR.
@@ -100,7 +101,7 @@ const getNetwork = () => {
 const getUnoptimizedCborUrl = (family: string): string | null => {
     const repo = FAMILY_REPO[family];
     if (!repo) return null;
-    return `${GITHUB_RAW_BASE_URL}/${repo}/master/deploy/${getNetwork()}/${family}.unoptimized.cbor`;
+    return `${GITHUB_RAW_BASE_URL}/${repo}/deploy/${getNetwork()}/${family}.unoptimized.cbor`;
 };
 
 // Every /scripts call used to fetch each family's CBOR from GitHub serially, so a request took many
